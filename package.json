@@ -8,7 +8,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node --env-file .env src/index.js",
-    "dev": "nodemon --exec \"node --env-file .env src/index.js\" --ignore \"*.db.json\"",
+    "dev": "nodemon --exec \"node --env-file .env src/index.js\" --ignore \"*.db.json\" --ignore \"*.db.json.tmp\"",
     "check": "node --check src/index.js && node --check src/config.js && node --check src/controllers/apiController.js && node --check src/routes/apiRoutes.js && node --check src/routes/pagesRoutes.js && node --check src/services/dbService.js && node --check src/services/percoService.js && node --check src/utils/helpers.js && node --check static/js/studentsRender.js"
   },
   "dependencies": {

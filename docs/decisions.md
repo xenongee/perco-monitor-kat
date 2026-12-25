@@ -1,6 +1,6 @@
 # Решения (ADR-журнал)
 
-Короткие записи о принятых решениях по ходу работы над `perco-monitor`. Подробности и контракты — в активной спеке [statuses-cooldown-and-pass-events.md](specs/statuses-cooldown-and-pass-events.md).
+Короткие записи о принятых решениях по ходу работы над `perco-monitor`. Подробности и контракты — в архивной спеке [fix-event-direction-and-cache-stability.md](specs/archive/fix-event-direction-and-cache-stability.md) (предыдущая итерация: [statuses-cooldown-and-pass-events.md](specs/archive/statuses-cooldown-and-pass-events.md)).
 
 ## 2026-12-23 — Push-события PERCo через «Реакцию на событие → Выполнить http-запрос» (`type_id: 114`)
 
@@ -113,9 +113,18 @@
 
 ## Открытые проверки к Фазе 3
 
-- `rooms: "1, 2"` в `_processLastEvents()` против зон `1..4`: не отсекает ли фильтр зоны общежитий 3/4 (проверить по живому API PERCo).
 - `total` в ответе `/api/accessReports/events` (назначение не подтверждено) и фактическое поведение пагинации.
 - Срок жизни токена `/api/system/auth` при простое; порог `bruteDetected`.
+
+## 2026-12-24 — Отчёт о проходах только по общежитиям, старт по наличию кэша
+
+**Решение.** `zones.ids` для `/api/accessReports/events` — `"3, 4"` (только турникеты общежитий), `rows: 5000` (страница с 1000 строк у PERCo отвечает ~18 с, 14-дневный отчёт по общежитиям укладывается в ~5 страниц). Проходы через турникет Техникума не меняют статус и не сохраняются в `lastEvent` (`isDormEvent`); `online`/`offline` считаются только по свежим (≤14 дней) общежитским проходам (`determineFreshStudentStatus`). `init()` при пустом/отсутствующем кэше запускает полный отчёт о проходах; при существующем кэше отчёт на старте не гоняется — статусы пересчитываются из `lastEvent` (`_normalizeStatuses`), нормализованный кэш сразу пишется, а если в старом кэше были события не через общежитие — один раз запускается фоновый `reconcileEvents()` (он же вернёт последний общежитский проход). `409` на ручной `POST` отдаёт `Retry-After`/`retryAfterSec` (оценка остатка цикла по длительности прошлого), клиент показывает «сервер занят, повторите через ~N мин» и не ждёт 60 секунд.
+
+**Почему.** Раньше `rooms: "1, 2"` возвращал и проходы в Техникум, а старое правило по `zone_enter` считало их `offline`: студент, который давно не проходил через общежитие (например, Разумов С. В., последний общежитский проход 22.09.2025), получал красный статус по сегодняшнему проходу в Техникум. Старый прод-кэш, где «Техникум» был `unknown`, тоже давал жёлтые для распознанной зоны. 20-минутный отчёт на каждом старте при готовом кэше не нужен.
+
+**Отклонено:** оставлять `rooms: "1, 2"` (статус «в общежитии» зависит от событий других зон); пересчитывать 14-дневный отчёт на каждом старте (кэш уже есть); блокировать кнопку «Обновить» на 60 секунд молчаливым ожиданием.
+
+**Проверки.** `npm run check` — exit 0; синтетика `helpers` (вход/выход в общежитие свежие → `online`/`offline`, Техникум свежий → `unknown`, старое общежитское событие → `unknown`, `isDormEvent`) — 5/5 PASS. Живой `rooms: "3, 4"` в PERCo: 20 586 записей за 14 дней, 0 событий не через общежития, `rows=5000` отдаёт 5000 строк за ~18 с (как и 1000).
 
 ## Сделано по ревью v3 (2026-12-24)
 
@@ -135,3 +144,77 @@
 - Гарантия записи: `_queueWrite()` резолвится признаком успеха (очередь не реджектит — следующий писатель не ломается); `lastSuccessfulUpdate` и `broadcastUpdate()` в `_reconcileEventsWork` и `applyExternalEvent` двигаются только при успешной записи — иначе SSE-клиенты мгновенно перечитали бы устаревший файл со свежим `lastUpdate`. Формулировка в readme приведена в соответствие.
 
 **Проверки.** `npm run check` — exit 0. Живой сервер на `:3005` с исправленным кодом: `GET /api/students?hostel=obch1|obch2` → 248/182 (сумма статусов = total), страницы `/obch1`/`/obch2` → 200, SSE подключается (`text/event-stream`), реальные проходы через общежитские турникеты доходят до `/api/event` (за 12-минутное наблюдение: 19 применённых событий, 19 SSE-сигналов `event: update`, 3 отклонено как «unknown user» — валидация до изменения состояния, 0 сбоев записи). Первый полный цикл «ростер + события» завершился успешно: пагинация 52252 строк за 53 страниц заняла ~20 мин (плановый интервал 2 ч это позволяет), итог — `unknown` 29/430 (~7%), запись кэша успешна, `lastSuccessfulUpdate` и SSE-сигнал сдвинулись после успешной записи.
+
+## 2026-12-24 — Проверка одной реакции «ИЛИ», статика `access_zone_id1/2` и миграция `4–7` → `17`
+
+**Что проверено на живом PERCo (`3.0.1.111`).** Восстановлен `tools/perco-test-server.js` (принимает только `POST /api/test` на `:8777`, остальное — `404`, логирует только безопасные поля в `.perco-test-webhook.log`). В реакцию `17` (`PercoMon`) временно добавлены все 6 считывателей техникума (`dev7`/`.97`, `dev13`/`.98`, `dev18`/`.99`, по r1 и r2). Подтверждено 6 живыми проходами тестового пользователя + проходами других людей:
+- **одна реакция работает как «ИЛИ»** по всем 6 условиям `type_id: 2` (ранняя гипотеза про «И» опровергнута);
+- **`access_zone_id1`/`access_zone_id2` статичны** и всегда равны `(in_id, out_id)` контроллера (`2 → 1` для `dev7`/`13`/`18`); на обоих считывателях приходит одна и та же пара;
+- фактическое направление задаётся `(device_id, resource_number)`: `r1` = `out_id → in_id`, `r2` = `in_id → out_id` (сверена каждая из 6 записей против `/api/accessReports/events`);
+- обновление реакции в PERCo API делается через **`POST /api/eventAction/:id`** (`PUT` даёт `404`), без `id`/`action_id` во вложенных объектах и без `object_id: null` в `actions[]` (`type_id: 114`).
+
+**Решение.** Предыдущая запись выше про «зона назначения — `access_zone_id2`, `resource_number` не определяет вход/выход» **опровергнута** — направление в `/api/event` определяется строго по карте `zones.readers` (`'9:1'`, `'9:2'`, `'11:1'`, `'11:2'`) в `src/config.js`. В PERCo-Web реакция `17` (`PercoMon`, `is_on=1`) переведена на боевой URL `http://192.168.15.50:3005/api/event` с 4 условиями (`dev9` r1/r2, `dev11` r1/r2); старые реакции `4`, `5`, `6`, `7` удалены; `16` (`MAX`) не затронута.
+
+## 2026-12-24 — Реализация спеки `fix-event-direction-and-cache-stability`
+
+- `src/config.js`: возвращены слаги `moroz`/`gorko` (без редиректов со старых `obch1`/`obch2`), добавлена карта `zones.readers`.
+- `src/utils/helpers.js`: вынесены `FUTURE_TOLERANCE_MS`, `parseEventTime()`; `isFreshEvent()` отклоняет события из будущего сверх допуска.
+- `src/services/percoService.js`: направление `/api/event` берётся из `zones.readers` (с коротким логом неизвестной пары без ПДн); в `_reconcileEventsWork()` отчёт авторитетен при равном `time_label` и непарсящемся `storedTime`; `init()` сразу отдаёт кэш с `mtime`, пересчитывает `currentStatus` только в памяти (не затирая `lastEvent` и не двигая `lastSuccessfulUpdate`/SSE) и фоном запускает `reconcileEvents()`; `applyExternalEvent()` пишет `_seenEventIds` и шлёт SSE только при `written === true`, а при `written === false` откатывает только если ссылка `student.lastEvent === appliedEvent` (до `_releaseLock()`); `_withLock(fn, kind)` ведёт `_lastDurationByKind` только по успешным циклам (`push` → `retryAfterSec: 5`); `_getNewToken()` отклоняет пустой/нестроковый токен; `_processLastEvents()` в `/api/accessReports/events`: поле `event.id` оказалось порядковым номером строки на странице (`1..rows`), а не глобальным ID события (дедуп по `event.id` выбрасывал страницы 2+ и превращал студентов без проходов на странице 1 в `unknown`); исправлено на составной ключ `${user_id}|${time_label}|${zone_exit_id ?? zone_exit}|${zone_enter_id ?? zone_enter}` и ограничено `MAX_EVENT_PAGES = 50`; лог `unknown` при пустом кэше не печатает `NaN%`.
+- `static/js/studentsRender.js` и `views/index.html`: ссылки `/moroz` и `/gorko`; после `202` убран 60-сек цикл; `409`/`429` чистят `state.error`; `state.notice` снимается при новом `lastUpdate` или для `⏳...` после успешного `fetchData()`; пустой `.students-count` не затирается; `hideOffline` работает для одиночек; нейтральный тултип `unknown`.
+
+## 2026-12-24 — Точечная догрузка последнего прохода для unknown (задача 017)
+
+**Решение.** После сверки 14-дневного окна для студентов с `currentStatus === 'unknown'` (и без свежего push-обновления во время цикла) `PercoService._lookupLastPassesForUnknown()` делает точечные запросы `GET /api/accessReports/events` с подтверждённым на живом PERCo `3.0.1.111` фильтром `userIds=<id>` (для каждого пользователя ~60–120 мс; 7 из 7 найдены за ~0.75 с вместо 5×18 с): с `rooms: "3, 4"`, `rows: 1`, `sidx: time_label`, `sord: desc`, `page: 1`, окно с `2024-01-01` до сегодня — заполняет `student.lastEvent` (только если он `null`/`undefined` или найденное событие свежее); без `rooms`, `rows: 1` — сохраняет справочное поле `student.lastAnyEvent = { time, from, to }`, если последний проход в целом свежее `lastEvent`, иначе `null`. Одновременно не более 4 запросов. Статус не меняется и остаётся `unknown`. Ошибка одного `userIds`-запроса логируется коротким `console.warn` без ПДн и не роняет цикл; для такого студента `lastAnyEvent` остаётся `undefined` для повтора на следующем тике. Уже заполненный `lastAnyEvent` (включая `null`) повторно не запрашивается; push-событие, сменившее `lastEvent`/статус во время запроса, пропускается.
+
+**Почему.** У `unknown`-студентов без проходов через общежития за 14 дней тултип показывал пустое «Событий нет»; в реальности у большинства есть старый проход через общежитие и/или свежий проход в Техникум, который не должен менять статус, но полезен в подсказке.
+
+**Клиент.** `formatTooltip()` для `unknown` показывает `lastEvent` (если есть) и отдельной фразой «Последний проход: `<time>` (`<from> → <to>`)», если `lastAnyEvent` новее `lastEvent`; «Событий нет» остаётся только когда нет ни `lastEvent`, ни более свежего `lastAnyEvent`.
+
+## 2026-12-24 — Серверное состояние обновления, атомарный кэш, дельта-сверка, UI-полировка и `aviakat-style 2.0.7`
+
+**Контракты и бэкенд.**
+- `GET /api/students` теперь возвращает `meta: { lastUpdate, hostel, isUpdating, updateKind, counts }`, где `isUpdating` и `updateKind` опираются на `percoService.activeUpdateKind` (короткая `'push'`-запись скрывается как `false`/`null`), а `counts` (`total`, `online`, `offline`, `unknown`) считается на сервере за один проход.
+- `POST /api/students/update` при `409` возвращает `{ message: 'Идёт обновление данных — повторите позже.' }` без `retryAfterSec` и заголовка `Retry-After` (оценка длительности `_lastDurationByKind` удалена; лок по-прежнему защищает и во время `'push'`, `429` с паузой `UPDATE_COOLDOWN_MINUTES` сохранён). Все JSON-сообщения `apiController.js` без эмодзи.
+- `dbService.write()` переведён на атомарную запись `students.db.json.tmp` → `fs.rename()` (с удалением `.tmp` при ошибке и до 3 повторов на `EPERM`/`EBUSY` в Windows); `*.db.json.tmp` добавлен в `.gitignore` и в `--ignore` для `nodemon`. `getStudents()` всегда читает из памяти без обращения к диску.
+- `PercoService`: добавлен общий `_runLocked(kind, label, fn)` для `syncRoster()`/`reconcileEvents()`; в `finally` у `_withLock()` порядок строго: сброс лока → `broadcastUpdate()` (для `'full'|'events'|'roster'`, в том числе при сбое и после `syncRoster()`) → `_flushCoalesced()`. Повторяющиеся логи `getStudents()` и построчные `Pass event applied`/`unknown user` удалены.
+- Дельта-сверка: порог актуальности остаётся `daysToCheck = 14`; введено поле в памяти `_lastReconcileAt` (двигается только при `written === true` в `_reconcileEventsWork()`, не от `push` и не от `fileStat.mtime`). Старт/пустой кэш/ручной цикл всегда тянут `14` дней; плановые 2-часовые тики после успешной сверки — `4..14` дней с пересчётом студентов вне выборки по 14-дневному порогу.
+
+**Фронтенд, ассеты и планы.**
+- `studentsRender.js`: удалён клиентский `countStatuses()`, используются `meta.isUpdating`/`meta.updateKind`/`meta.counts`, введён `noticeKind` (`'started'|'busy'|'cooldown'`, чтобы push-события не затирали уведомление о паузе `429`), убраны эмодзи из `.last-update`/`.empty-state`, кнопки шапки `2rem`, иконки `1rem`, кнопка «Размер текста» масштабирует весь UI через `--ui-scale` в `[0.9, 1.2]` (тултип в `%`).
+- Удалены неиспользуемые `static/fonts/Inter-Regular.woff2` и `Inter-Bold.woff2` вместе с пустым каталогом `static/fonts/`.
+- Перевендорен `aviakat-style 2.0.7` (из `dist/` релиза `954a701`): подключены `.avi-scroll`, `.avi-text-base`, `.avi-m-0`, `.avi-gap-3`, `.avi-truncate`, `.avi-tabular-nums`, `.avi-spin` и живые tooltip; дублирующие локальные CSS-правила (скроллбар, `@keyframes spin`, усечение текста, `margin: 0` и `tabular-nums`) удалены.
+- JSDoc и комментарии в JS-файлах приведены к корректному русскому языку (без ссылок на архивные задачи/фазы).
+- **В планах:** будущий 4-й статус `home` (дома / у родственников) с обновлением вебхуком от `aviakat-obsh-bot` вынесен в отдельную следующую итерацию.
+
+## 2026-12-25 — Кнопка «Размер текста» и масштаб `--ui-scale` удалены (задача 021)
+
+**Решение.** Убраны кнопка «Размер текста», `state.fontSize`, `sizeTextButton`, `applyFontSize()`, `changeSizeText()`, чтение/запись `localStorage.fontSize`, CSS `--ui-scale` и связанные правила `.size-text`. Кнопки «Обновить» и «Списком/Столбцом» сохранены с собственными размерами; масштаб страницы возвращён к браузерному значению по умолчанию. API и вендор не изменены.
+
+**Почему.** Масштабирование всего UI больше не используется; старый ключ `localStorage.fontSize` оставлен в браузере, но код его больше не читает и не пишет.
+
+- [x] Проверить `npm run check`, `git diff --check`, отсутствие удалённых символов и живой DOM на временном синтетическом сервере `/moroz` и `/gorko` через `playwright-cli`.
+
+## 2026-12-25 — Даты событий в тултипах выводятся как DD.MM.YYYY (задача 020)
+
+**Решение.** В `static/js/studentsRender.js` добавлен `formatEventTimeDisplay()`: он преобразует дату только при формировании текста тултипа. `lastEvent.time` и `lastAnyEvent.time` передаются через него в `eventText`/`anyEventText`; исходные строки по-прежнему идут в `parseTime()` и сравнения свежести. API, `students.db.json` и формат хранения не изменены. Нестандартные и пустые значения возвращаются без изменения.
+
+**Почему.** В тултипах нужен привычный формат `DD.MM.YYYY HH:MM:SS`, но сравнение дат должно продолжать работать с исходным форматом PERCo.
+
+- [x] Проверить `node --check static/js/studentsRender.js`, `git diff --check`, executable-проверки задачи `020` и живые тултипы на `/moroz` и `/gorko` через `playwright-cli`.
+
+## 2026-12-25 — Тултипы статусов унифицированы, список unknown на бейдже «Неизвестно» (задача 018)
+
+**Решение.** `formatTooltip()` во всех ветках убрал эмодзи и вынес полное ФИО в отдельную первую строку; логика `anyIsNewer` и «Последний проход: …» сохранены — все тултипы строк начинаются с полного ФИО и без эмодзи. В `renderMonitor()` бейдж «Неизвестно» (`data-tone="warning"`) при `unknown > 0` получает живой тултип через DOM API (`classList.add('avi-tooltip')`, `tabindex="0"`, `data-tooltip`) с построчным списком `<комната> — <ФИО>` в порядке этажей/комнат (до 15 строк + `…и ещё N`); при пустом unknown тултип не ставится. ФИО в `innerHTML` не интерполируется (только атрибут). Вынесен чистый помощник `buildUnknownListText(studentsData)`.
+
+**Почему.** У бейджа «Неизвестно» не было подсказки, а тултип `unknown`-строки отличался форматом от `online`/`offline` и содержал эмодзи; список неизвестных полезен дежурному без открытия фильтра.
+
+**CSS.** `.avi-tooltip-pop` в `static/styles/style.css` (вендор не тронут): `white-space: pre-line` + `font-variant-numeric: tabular-nums` + `width: max-content` + `max-width: min(24rem, calc(100vw - 1rem))`. Тултип строки многострочный: 1-я строка — полное ФИО, далее «`<Статус>: <время> (<откуда> → <куда>)`» / «…данные отсутствуют»; для `unknown` используются формулировки «Неизвестно, событий нет», «Неизвестно, нет актуального прохода через общежитие:» и «Неизвестно, проходов через общежитие нет», при `anyIsNewer` добавляется отдельная «Последний проход: …». Переносы `\n` (не HTML), эмодзи нет, `buildUnknownListText` не менялся (список бейджа построчный). Длинное ФИО может переноситься при `overflow-wrap: anywhere` и ограничении `24rem`.
+
+**Проверки.** `npm run check` — exit 0; `git diff --check` — exit 0; синтетика `$env:TEMP\opencode\verify-018b.js` (удалена): ФИО в первой строке, `\n` в тексте, отсутствие эмодзи, 2/3/4 строки по веткам (online/offline 2, unknown без событий 2, с dorm-событием 3, c `anyIsNewer` 3-4), бейдж-хелпер не менялся — `ALL 018B SYNTHETIC ASSERTS PASS`. Живой сервер `:3005`, `playwright-cli` сессия `rowcheck` (закрыта, файл удалён): hover строки `.info` на `/moroz` и `/gorko` — `.avi-tooltip-pop` содержит 2 логические строки (`white-space: pre-line`), ширина ≤ 384px (24rem); badge hover — список 1 строка (/moroz unknown=1) и 6 строк на `/gorko`; у `.info` тултип без эмодзи и с ФИО первой строкой, `title` у `.student-name` отсутствует, у `.student-status` нет `data-tooltip`/`tabindex`. Координаты тире не утверждались как универсальное выравнивание: `tabular-nums` выравнивает цифры одинаковой разрядности.
+
+## 2026-12-25 — Финальная полировка, `aviakat-style 2.0.8` и надёжность запросов
+
+- Спека итерации `backend-update-state-atomic-cache-and-ui-polish.md` перенесена в `docs/specs/archive/` (`status: archived`, `archived_at: 2026-12-25`); задачи 008–017 заархивированы через `taskmd`, `.taskmd.yaml` упрощён до `dir: ./docs/tasks`.
+- `aviakat-style 2.0.8`: правило отступа `margin-block-start: 1rem` переведено на `:where(:is(p, ul, ol, dl, blockquote, figure, pre, fieldset, details, hr):not(:first-child):not(details > *))` (вес `(0,0,0)`), поэтому утилиты `.avi-m-0`/`.avi-mt-0` перебивают его везде. В `static/styles/style.css` удалён локальный костыль `.monitor-header .last-update { margin: 0 }`; `.size-text .i` выровнен (`width/height: 1em; vertical-align: 0`), `.row` использует `var(--avi-radius-md)`. Вендор обновлён побайтово (8 файлов, хэши шрифтов сверены).
+- `studentsRender.js`: `fetchData()` защищён монотонным `fetchSeq` (устаревший ответ не перезаписывает state и не сбрасывает `isLoading`), `formatTooltip()` использует `parseTime()` и требует конечное `anyEventTime`, ссылки на DOM-элементы шапки закэшированы, неиспользуемый `statusEl.setAttribute('status', ...)` удалён, ошибка при уже загруженном списке не очищает список, при `409` убран двойной `renderMonitor()`.
+- `percoService.js`/`helpers.js`/`apiController.js`: `_fetch()` использует `AbortSignal.timeout` (30 с; 60 с для `/api/accessReports/events`) и проверяет `Object.hasOwn` при переборе `queryParams`; `_getAllStudentsInfo()` обрывает цикл пачек после первой ошибки; добавлен `isNewerEvent(next, prev)` и применён в `_processLastEvents`, `_lookupLastPassesForUnknown`, `_reconcileEventsWork` и `applyExternalEvent` (особая ветка равенства времени сохранена); `getStudents()` стал синхронным (вызов в `apiController.js` без `await`).

@@ -3,4 +3,7 @@
 node_modules
 package-lock.json
 *.db.json
+*.db.json.tmp
 .perco-test-webhook.log
+docs/specs/
+docs/tasks/

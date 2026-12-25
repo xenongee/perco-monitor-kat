@@ -5,8 +5,8 @@
 const { env } = require('node:process');
 
 const hostelMapping = {
-    obch1: "Общежитие №1",
-    obch2: "Общежитие №2"
+    moroz: "Общежитие №1",
+    gorko: "Общежитие №2"
 };
 
 const cooldownMinutes = Number(env.UPDATE_COOLDOWN_MINUTES);
@@ -16,6 +16,13 @@ const updateCooldownMs = (Number.isFinite(cooldownMinutes) && cooldownMinutes > 
 
 // Потолок задержки setInterval — 32-битный знаковый мс (~596 ч); больше -> переполнение таймера.
 const SYNC_HOURS_CAP = 596;
+/**
+ * Разбирает часы плановой синхронизации из env: конечное число в (0; 596],
+ * иначе значение по умолчанию.
+ * @param {string|undefined} raw значение переменной окружения
+ * @param {number} defaultHours значение по умолчанию в часах
+ * @returns {number} часы синхронизации
+ */
 const parseSyncHours = (raw, defaultHours) => {
     const hours = Number(raw);
     return (Number.isFinite(hours) && hours > 0 && hours <= SYNC_HOURS_CAP) ? hours : defaultHours;
@@ -35,25 +42,27 @@ const config = {
         token: env.PERCO_TOKEN,
     },
     properties: {
-        hostelMapping, //additional_fields
-        zones: { //zone
-            ids: "1, 2",
+        hostelMapping, // поле additional_fields «Общежитие»
+        zones: { // зоны турникетов и карта считывателей
+            // Зоны общежитий для отчёта о проходах (параметр rooms): только проходы
+            // через считыватели общежитий, без «Техникум» (2) и «Неконтролируемая» (1).
+            ids: "3, 4",
             enter: Object.values(hostelMapping),
             exit: ["Неконтролируемая территория", "Техникум"],
-            byId: {
-                1: "Неконтролируемая территория",
-                2: "Техникум",
-                3: "Общежитие №1",
-                4: "Общежитие №2"
+            // PERCo eventAction шлёт статическую пару (in_id, out_id) контроллера,
+            // поэтому направление задаёт только пара device_id:resource_number (r1 = out->in, r2 = in->out).
+            readers: {
+                '9:1': { from: "Общежитие №1", to: "Неконтролируемая территория" },
+                '9:2': { from: "Неконтролируемая территория", to: "Общежитие №1" },
+                '11:1': { from: "Неконтролируемая территория", to: "Общежитие №2" },
+                '11:2': { from: "Общежитие №2", to: "Неконтролируемая территория" }
             }
         },
-        divisions_id: { //division
-            students: 5,
-            ochnoeOtdelenie: 10,
-            obchezhitie2: 80
+        divisions_id: { // подразделение PERCo
+            students: 5
         },
-        hostel: 'Общежитие', //additional_fields
-        room: '№ комнаты', //additional_fields
+        hostel: 'Общежитие', // поле additional_fields
+        room: '№ комнаты', // поле additional_fields
     }
 };
 
