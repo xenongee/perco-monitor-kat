@@ -14,21 +14,17 @@ apiRouter.get('/', (_, res) => {
 });
 
 // Получение списка студентов через контроллер API этого приложения
-apiRouter.get('/students', (req, res) => {
-    apiController.getStudentsByHostel(req, res);
-});
+apiRouter.get('/students', apiController.getStudentsByHostel);
 
 // Принудительное обновление данных о студентах через контроллер API этого приложения
-apiRouter.post('/students/update', async (_, res) => {
-    apiController.forceUpdate(_, res);
-});
+apiRouter.post('/students/update', apiController.forceUpdate);
 
-// Priyom push-sobytiy prohodov PERCo (faza 3): telo — application/x-www-form-urlencoded
-// s syrym JSON vnutri, poetomu na marshrute podklyuchen otdelnyy tekstsyy parser
-// (globalnyy express.json() takoe telo ne razaberet). Bystryy 200 — v kontrolere.
+// Приём push-событий проходов PERCo: тело — application/x-www-form-urlencoded
+// с сырым JSON внутри, поэтому на маршруте подключён отдельный текстовый парсер
+// (глобальный express.json() такое тело не разберёт). Быстрый 200 — в контроллере.
 apiRouter.post('/event', express.text({ type: 'application/x-www-form-urlencoded' }), apiController.handleEvent);
 
-// SSE-поток уведомлений (задача 005): pod /api, chtoby ne ukhodil v pagesRoutes /:hostel.
+// SSE-поток уведомлений: под /api, чтобы не уходил в pagesRoutes /:hostel.
 apiRouter.get('/events/stream', apiController.eventsStream);
 
 // Экспорт роутера для использования в основном приложении

@@ -1,93 +1,85 @@
 /**
- * Скрипт для отображения списка студентов на странице монитора
- * Обеспечивает обновление данных и рендеринг списка студентов
+ * Скрипт отображения списка студентов на странице монитора.
  */
 const statuses = window.APP_CONFIG.statuses;
 const state = {
-    students: [],
+    students: null,
     isLoading: false,
     error: null,
     notice: null,
+    noticeKind: null,
+    serverUpdating: false,
+    serverUpdateKind: null,
+    counts: null,
     lastUpdate: null,
-    onlineCount: 0,
-    offlineCount: 0,
-    unknownCount: 0,
-    totalCount: 0,
-    hideOffline: false,
-    fontSize: 0.8,
-}
+    viewMode: 'list',
+    nameMode: 'full',
+};
+
 const studentsListElement = document.querySelector('.students-list');
 const studentTemplate = document.querySelector('.student-template');
-const sizeTextButton = document.querySelector('.size-text');
-const hideOfflineButton = document.querySelector('.hide-offline');
+const updateButton = document.querySelector('.update-button');
+const lastUpdateElement = document.querySelector('.last-update');
+const studentsCountElement = document.querySelector('.students-count');
+const viewModeButton = document.querySelector('.view-mode');
+const nameModeButton = document.querySelector('.name-mode');
 const selectedHostel = window.location.pathname.substring(1);
+let fetchSeq = 0;
 
+const STATUS_META = {
+    [statuses.online]: { icon: '🟢', label: 'Присутствует' },
+    [statuses.offline]: { icon: '🔴', label: 'Отсутствует' },
+    [statuses.unknown]: { icon: '🟡' },
+};
+
+/**
+ * Запуск ручного обновления данных в фоне и обработка ответов 202/409/429
+ * @returns {Promise<void>}
+ */
 async function forceUpdate() {
     state.isLoading = true;
     renderMonitor();
+    let fetchedAfterBusy = false;
 
     try {
-        // Отправляем команду на обновление
         const updateResponse = await fetch('/api/students/update', { method: 'POST' });
+        state.error = null;
 
         if (updateResponse.status === 429) {
             const payload = await updateResponse.json().catch(() => ({}));
             const retryMin = payload.retryAfterSec ? Math.ceil(payload.retryAfterSec / 60) : '?';
-            state.notice = `⏸ Обновление уже запускалось недавно. Повторить можно через ~${retryMin} мин.`;
-            state.isLoading = false;
-            renderMonitor();
-            return;
-        }
-
-        if (updateResponse.status === 409) {
-            state.notice = '⏳ Обновление уже идёт — ждём его завершения…';
-        } else if (!updateResponse.ok && updateResponse.status !== 202) {
+            state.noticeKind = 'cooldown';
+            state.notice = `Обновление уже запускалось недавно. Повторить можно через ~${retryMin} мин.`;
+        } else if (updateResponse.status === 409) {
+            state.noticeKind = 'busy';
+            state.notice = 'Идёт обновление данных — повторите позже.';
+            await fetchData();
+            fetchedAfterBusy = true;
+        } else if (updateResponse.status === 202 || updateResponse.ok) {
+            state.noticeKind = 'started';
+            state.notice = 'Запущено обновление данных...';
+            state.serverUpdating = true;
+            state.serverUpdateKind = 'full';
+        } else {
             throw new Error(`Update request failed: ${updateResponse.status} ${updateResponse.statusText}`);
-        }
-
-        // Запоминаем старое время обновления
-        const oldLastUpdate = state.lastUpdate ? new Date(state.lastUpdate).getTime() : 0;
-
-        // Ждём смены lastUpdate до 60 с (ручное обновление 256 карточек + события может идти дольше;
-        // по истечении показываем notice, а 5-минутный фоновый опрос продолжит обновлять данные).
-        let attempts = 0;
-        const maxAttempts = 60;
-
-        while (attempts < maxAttempts) {
-            await fetchData(); // Получаем текущие данные
-
-            const newLastUpdate = state.lastUpdate ? new Date(state.lastUpdate).getTime() : 0;
-
-            // Если время обновления изменилось - данные обновились!
-            if (newLastUpdate > oldLastUpdate) {
-                state.error = null;
-                state.notice = null;
-                break;
-            }
-
-            // Ждем 1 секунду перед следующей попыткой
-            await new Promise(resolve => setTimeout(resolve, 1000));
-            attempts++;
-        }
-
-        if (attempts >= maxAttempts) {
-            state.notice = '⚠️ Обновление длится дольше минуты — посмотрите данные позже';
-            console.warn('⚠️ Данные не обновились за 60 секунд');
         }
     } catch (e) {
         state.error = e;
         console.error(e);
-        state.isLoading = false;
-        renderMonitor();
-        throw e;
+    } finally {
+        if (!fetchedAfterBusy) {
+            state.isLoading = false;
+            renderMonitor();
+        }
     }
 }
 
 /**
- * Получение списка студентов по конкретному общежитию
- * Выполняет запрос к API для получения актуальных данных о студентах
+ * Получение списка студентов и серверного состояния обновления
+ * @returns {Promise<void>}
  */
 async function fetchData() {
+    const seq = ++fetchSeq;
     if (!state.isLoading) {
         state.isLoading = true;
         renderMonitor();
@@ -98,362 +90,413 @@ async function fetchData() {
         const response = await fetch(dataPath);
 
         if (!response.ok) {
-            const error = new Error(`Fetching '${dataPath}' failed: ${response.status} ${response.statusText}`);
-            error.statusCode = response.status;
-            error.statusText = response.statusText;
-            error.details = await response.text();
-            throw error;
+            throw new Error(`Fetching '${dataPath}' failed: ${response.status} ${response.statusText}`);
         }
 
         const responsePayload = await response.json();
-
-        if (!responsePayload) {
-            throw new Error('Invalid responseData structure from server');
-        }
-
-        if (!responsePayload.meta || !responsePayload.data) {
+        if (seq !== fetchSeq) return;
+        if (!responsePayload || !responsePayload.meta || !responsePayload.data) {
             console.warn('!> Invalid response structure:', responsePayload);
             state.error = new Error('Invalid response structure from server');
         } else {
-            if (Object.keys(responsePayload.data).length === 0) {
-                console.warn('!> No students data received (empty hostel?)');
-            }
+            const meta = responsePayload.meta;
             const previousLastUpdate = state.lastUpdate ? new Date(state.lastUpdate).getTime() : 0;
-            const nextLastUpdate = responsePayload.meta.lastUpdate ? new Date(responsePayload.meta.lastUpdate).getTime() : 0;
+            const nextLastUpdate = meta.lastUpdate ? new Date(meta.lastUpdate).getTime() : 0;
             state.students = responsePayload.data;
-            state.lastUpdate = responsePayload.meta.lastUpdate;
+            state.counts = meta.counts || { total: 0, online: 0, offline: 0, unknown: 0 };
+            state.lastUpdate = meta.lastUpdate;
+            state.serverUpdating = Boolean(meta.isUpdating);
+            state.serverUpdateKind = meta.updateKind || null;
             state.error = null;
-            // Успешный опрос с новым lastUpdate снимает залипшее уведомление о паузе/ожидании.
             if (nextLastUpdate > previousLastUpdate) {
                 state.notice = null;
+                state.noticeKind = null;
+            } else if (meta.isUpdating === false && (state.noticeKind === 'started' || state.noticeKind === 'busy')) {
+                state.notice = null;
+                state.noticeKind = null;
             }
         }
-
-        // console.log(`Updated: ${new Date().toLocaleTimeString()}`);
     } catch (e) {
+        if (seq !== fetchSeq) return;
         state.error = e;
         console.error(e);
     } finally {
-        setTimeout(() => {
+        if (seq === fetchSeq) {
             state.isLoading = false;
             renderMonitor();
-        }, 900);
+        }
     }
 }
 
 /**
- * Рендер монитора (списка студентов) на основе состояний
- * Обновляет отображение списка студентов в зависимости от текущего состояния
+ * Разбирает время события PERCo в миллисекунды или NaN
+ * @param {string} str время события
+ * @returns {number} миллисекунды или NaN
+ */
+function parseTime(str) {
+    return str ? Date.parse(String(str).trim().replace(' ', 'T')) : NaN;
+}
+
+/**
+ * Преобразует дату события для отображения в тултипе.
+ * @param {string} timeStr исходное время события
+ * @returns {string} дата в формате DD.MM.YYYY или исходная строка
+ */
+function formatEventTimeDisplay(timeStr) {
+    return String(timeStr ?? '').replace(/^(\d{4})-(\d{2})-(\d{2})(.*)$/, '$3.$2.$1$4');
+}
+
+/**
+ * Формирует текст всплывающей подсказки для студента
+ * @param {Object} student студент с полями currentStatus, lastEvent, lastAnyEvent, name
+ * @returns {string} текст подсказки
+ */
+function formatTooltip(student) {
+    const status = STATUS_META[student.currentStatus] ? student.currentStatus : statuses.unknown;
+    const eventText = student.lastEvent
+        ? `${formatEventTimeDisplay(student.lastEvent.time)} (${student.lastEvent.from} → ${student.lastEvent.to})`
+        : null;
+    const anyEventText = student.lastAnyEvent
+        ? `${formatEventTimeDisplay(student.lastAnyEvent.time)} (${student.lastAnyEvent.from} → ${student.lastAnyEvent.to})`
+        : null;
+    const lines = [student.name];
+
+    if (status === statuses.unknown) {
+        const lastEventTime = parseTime(student.lastEvent && student.lastEvent.time);
+        const anyEventTime = parseTime(student.lastAnyEvent && student.lastAnyEvent.time);
+        const anyIsNewer = Boolean(anyEventText) && Number.isFinite(anyEventTime) && (
+            !Number.isFinite(lastEventTime) ||
+            anyEventTime > lastEventTime
+        );
+        if (!eventText && !anyIsNewer) {
+            lines.push('Неизвестно, событий нет');
+        } else {
+            lines.push(eventText
+                ? 'Неизвестно, нет актуального прохода через общежитие:'
+                : 'Неизвестно, проходов через общежитие нет');
+            if (eventText) lines.push(eventText);
+        }
+        if (anyIsNewer) lines.push(`Последний проход: ${anyEventText}`);
+        return lines.join('\n');
+    }
+    lines.push(eventText
+        ? `${STATUS_META[status].label}: ${eventText}`
+        : `${STATUS_META[status].label}: данные отсутствуют`);
+    return lines.join('\n');
+}
+
+/**
+ * Собирает построчный текст тултипа для бейджа «Неизвестно» (до 15 строк).
+ * @param {Object} studentsData студенты, сгруппированные по этажам и комнатам
+ * @returns {string} текст тултипа или пустая строка, если список unknown пуст
+ */
+function buildUnknownListText(studentsData) {
+    if (!studentsData) return '';
+    const lines = [];
+    for (const rooms of Object.values(studentsData)) {
+        for (const studentsInRoom of Object.values(rooms)) {
+            for (const student of studentsInRoom) {
+                if (student.currentStatus !== statuses.online && student.currentStatus !== statuses.offline) {
+                    lines.push(`${student.hostelRoom} — ${student.name}`);
+                }
+            }
+        }
+    }
+    if (lines.length === 0) return '';
+    const maxLines = 15;
+    let text = lines.slice(0, maxLines).join('\n');
+    if (lines.length > maxLines) {
+        text += `\n…и ещё ${lines.length - maxLines}`;
+    }
+    return text;
+}
+
+/**
+ * Собирает текст тултипа с последними событиями студентов.
+ * @param {Object} studentsData студенты, сгруппированные по этажам и комнатам
+ * @param {number} limit максимальное число событий
+ * @returns {string} построчный текст тултипа или пустая строка
+ */
+function buildRecentEventsText(studentsData, limit = 10) {
+    if (!studentsData) return '';
+    const events = [];
+    for (const rooms of Object.values(studentsData)) {
+        for (const studentsInRoom of Object.values(rooms)) {
+            for (const student of studentsInRoom) {
+                if (!student || !student.lastEvent) continue;
+                const eventTime = parseTime(student.lastEvent.time);
+                if (!Number.isFinite(eventTime)) continue;
+                events.push({ student, event: student.lastEvent, eventTime });
+            }
+        }
+    }
+    return events
+        .sort((a, b) => b.eventTime - a.eventTime)
+        .slice(0, limit)
+        .map(({ student, event: ev }) =>
+            `${student.hostelRoom} — ${student.name}\n${formatEventTimeDisplay(ev.time)} (${ev.from} → ${ev.to})`)
+        .join('\n\n');
+}
+
+/**
+ * Скрывает открытый tooltip перед пересборкой DOM.
+ */
+function hideStaleTooltip() {
+    const pop = document.querySelector('.avi-tooltip-pop');
+    if (pop && !pop.hidden) {
+        pop.hidden = true;
+        pop.textContent = '';
+    }
+}
+
+/**
+ * Перерисовывает шапку, статусы и список студентов по текущему состоянию
  */
 function renderMonitor() {
-    const updateButton = document.querySelector('.update-button');
-    const lastUpdateElement = document.querySelector('.last-update');
-    const studentsCountElement = document.querySelector('.students-count');
+    const hasStudents = Boolean(state.students && Object.keys(state.students).length > 0);
 
-    if (state.isLoading) {
-        updateButton.classList.add('updating');
-    } else {
-        updateButton.classList.remove('updating');
+    const isUpdating = state.isLoading || state.serverUpdating;
+    updateButton.classList.toggle('updating', isUpdating);
+    const updateIcon = updateButton.querySelector('.i');
+    if (updateIcon) {
+        updateIcon.classList.toggle('avi-spin', isUpdating);
     }
 
     if (state.error) {
         lastUpdateElement.textContent = 'Ошибка получения данных: ' + state.error.message;
-        studentsListElement.innerHTML = '';
-    } else if (!state.students || Object.keys(state.students).length === 0) {
-        lastUpdateElement.textContent = 'Нет данных о студентах';
-        studentsCountElement.innerHTML = 'Общежитие пустое или данные загружаются...';
-        studentsListElement.innerHTML = '<div style="padding:2em;text-align:center;color:gray">📭 Студентов нет</div>';
+        if (!hasStudents) {
+            hideStaleTooltip();
+            studentsListElement.innerHTML = '';
+        }
+        return;
+    }
+
+    if (state.serverUpdating) {
+        const updatingText = state.serverUpdateKind === 'full'
+            ? 'Идёт полное обновление данных...'
+            : state.serverUpdateKind === 'events'
+                ? 'Идёт сверка проходов...'
+                : 'Идёт обновление списка жильцов...';
+        lastUpdateElement.textContent = updatingText;
     } else if (state.notice) {
         lastUpdateElement.textContent = state.notice;
+    } else if (!hasStudents) {
+        lastUpdateElement.textContent = 'Нет данных о студентах';
     } else {
-        lastUpdateElement.innerHTML = state.lastUpdate ? `Последнее обновление: <b>${new Date(state.lastUpdate).toLocaleString()}</b>` : '...';
+        lastUpdateElement.innerHTML = state.lastUpdate
+            ? `Последнее обновление: <b>${new Date(state.lastUpdate).toLocaleString()}</b>`
+            : '...';
     }
 
-    state.onlineCount = Object.values(state.students)
-        .flatMap(floor => Object.values(floor).flatMap(room => room))
-        .filter(student => student.currentStatus === 'online').length;
-    state.offlineCount = Object.values(state.students)
-        .flatMap(floor => Object.values(floor).flatMap(room => room))
-        .filter(student => student.currentStatus === 'offline').length;
-    state.totalCount = state.students ?
-        Object.values(state.students)
-            .reduce((acc, floor) => acc + Object.values(floor)
-                .reduce((acc, room) => acc + room.length, 0), 0) : 0;
-    // unknown = не online и не offline (включая undefined/null из старого кэша)
-    state.unknownCount = state.totalCount - state.onlineCount - state.offlineCount;
+    if (!hasStudents) {
+        hideStaleTooltip();
+        studentsCountElement.textContent = 'Общежитие пустое или данные загружаются...';
+        studentsListElement.innerHTML = '<div class="empty-state">Студентов нет</div>';
+        return;
+    }
 
-    // const studentStatusNullList = Object.values(state.students)
-    //     .flatMap(floor => Object.values(floor).flatMap(room => room))
-    //     .filter(student => student.currentStatus === null);
-    // if (studentStatusNullList.length >= 1) {
-    //     console.log('Students with null status:');
-    //     studentStatusNullList.forEach(s => console.log(`- ${s.name} (ID: ${s.id}, status: ${s.currentStatus})`));
-    // }
+    const counts = state.counts || { total: 0, online: 0, offline: 0, unknown: 0 };
+    studentsCountElement.innerHTML =
+        `<span class="avi-badge">Всего: <b>${counts.total}</b></span>` +
+        `<span class="avi-badge" data-tone="success">В здании: <b>${counts.online}</b></span>` +
+        `<span class="avi-badge" data-tone="error">Не в здании: <b>${counts.offline}</b></span>` +
+        `<span class="avi-badge" data-tone="warning">Неизвестно: <b>${counts.unknown}</b></span>`;
+    hideStaleTooltip();
 
-    studentsCountElement.innerHTML = `Общее кол-во: <b>${state.totalCount}</b>. Кол-во в здании: <b>${state.onlineCount}</b>. Не в здании: <b>${state.offlineCount}</b>. Неизвестно: <b>${state.unknownCount}</b>`;
+    const totalBadge = studentsCountElement.querySelector('.avi-badge:not([data-tone])');
+    const recentText = buildRecentEventsText(state.students);
+    if (totalBadge && recentText) {
+        totalBadge.classList.add('avi-tooltip');
+        totalBadge.setAttribute('tabindex', '0');
+        totalBadge.setAttribute('data-tooltip', recentText);
+    }
 
-    if (state.students) {
+    const unknownBadge = studentsCountElement.querySelector('.avi-badge[data-tone="warning"]');
+    const unknownText = buildUnknownListText(state.students);
+    if (unknownBadge && unknownText) {
+        unknownBadge.classList.add('avi-tooltip');
+        unknownBadge.setAttribute('tabindex', '0');
+        unknownBadge.setAttribute('data-tooltip', unknownText);
+    }
+
+    renderStudentsList(state.students);
+}
+
+/**
+ * Сокращает ФИО для строк списка.
+ * @param {string} fullName полное имя студента
+ * @returns {string} сокращённое имя или исходная строка
+ */
+function formatShortName(fullName) {
+    const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 3) {
+        return `${parts[0]} ${parts[1].charAt(0)}. ${parts[2].charAt(0)}.`;
+    }
+    if (parts.length === 2) {
+        return `${parts[0]} ${parts[1].charAt(0)}.`;
+    }
+    return parts[0] || '';
+}
+
+/**
+ * Распределяет комнаты этажа между двумя подколонками без разрыва комнат.
+ * @param {Array<Array<Object>>} roomGroups студенты, сгруппированные по комнатам
+ * @returns {Array<Array<Array<Object>>>} две подколонки с группами комнат
+ */
+function splitRoomsIntoTwoColumns(roomGroups) {
+    if (roomGroups.length < 2) {
+        return [roomGroups.slice(), []];
+    }
+    const total = roomGroups.reduce((sum, students) => sum + students.length, 0);
+    let splitIndex = 1;
+    let bestDifference = total;
+    let currentCount = 0;
+    for (let index = 1; index < roomGroups.length; index++) {
+        currentCount += roomGroups[index - 1].length;
+        const difference = Math.abs(total - 2 * currentCount);
+        if (difference < bestDifference) {
+            bestDifference = difference;
+            splitIndex = index;
+        }
+    }
+    return [roomGroups.slice(0, splitIndex), roomGroups.slice(splitIndex)];
+}
+
+/**
+ * Применяет режим отображения списка.
+ * @param {string} mode запрашиваемый режим отображения
+ */
+function applyViewMode(mode) {
+    state.viewMode = mode === 'columns' ? 'columns' : 'list';
+    const isColumns = state.viewMode === 'columns';
+    viewModeButton.querySelector('.viewList').classList.toggle('avi-hidden', isColumns);
+    viewModeButton.querySelector('.viewColumns').classList.toggle('avi-hidden', !isColumns);
+    viewModeButton.querySelector('.view-mode-label').textContent = isColumns ? 'Столбцом' : 'Списком';
+    viewModeButton.setAttribute('data-tooltip', isColumns ? 'Переключить на список' : 'Переключить на столбец');
+}
+
+/**
+ * Переключает режим списка и сохраняет выбор.
+ */
+function toggleViewMode() {
+    applyViewMode(state.viewMode === 'list' ? 'columns' : 'list');
+    localStorage.setItem('viewMode', state.viewMode);
+    if (state.students && Object.keys(state.students).length > 0) {
         renderStudentsList(state.students);
+    } else {
+        renderMonitor();
     }
 }
 
 /**
- * Формирование и рендер непосредственно самого списка студентов
- * @param {Object} studentsData - данные о студентах, структурированные по этажам и комнатам
+ * Применяет формат отображения ФИО в строках списка.
+ * @param {string} mode запрашиваемый формат ('full' | 'short')
+ */
+function applyNameMode(mode) {
+    state.nameMode = mode === 'short' ? 'short' : 'full';
+    const isShort = state.nameMode === 'short';
+    nameModeButton.querySelector('.name-mode-label').textContent = isShort ? 'Неполное ФИО' : 'Полное ФИО';
+    nameModeButton.setAttribute('data-tooltip', isShort ? 'Показывать полное ФИО' : 'Сокращать ФИО');
+}
+
+/**
+ * Переключает формат ФИО и сохраняет выбор.
+ */
+function toggleNameMode() {
+    applyNameMode(state.nameMode === 'full' ? 'short' : 'full');
+    localStorage.setItem('nameMode', state.nameMode);
+    if (state.students && Object.keys(state.students).length > 0) {
+        renderStudentsList(state.students);
+    } else {
+        renderMonitor();
+    }
+}
+
+/**
+ * Рендерит список студентов по этажам и комнатам
+ * @param {Object} studentsData студенты, сгруппированные по этажам и комнатам
  */
 function renderStudentsList(studentsData) {
+    hideStaleTooltip();
     studentsListElement.innerHTML = '';
 
-    Object.keys(studentsData).forEach(floor => {
-        // Create column for each floor
+    const appendStudent = (container, studentsInRoom, index) => {
+        const student = studentsInRoom[index];
+        const lastIndex = studentsInRoom.length - 1;
+        const fragment = studentTemplate.content.cloneNode(true);
+        const studentDiv = fragment.querySelector('.info');
+        const roomEl = studentDiv.querySelector('.student-room');
+        const nameEl = studentDiv.querySelector('.student-name');
+        const statusEl = studentDiv.querySelector('.student-status');
+        const statusKey = STATUS_META[student.currentStatus] ? student.currentStatus : statuses.unknown;
+
+        if (studentsInRoom.length > 1) {
+            if (index < lastIndex) studentDiv.classList.add('same-room');
+            if (index > 0) studentDiv.classList.add('room-cont');
+        }
+
+        studentDiv.dataset.status = statusKey;
+        studentDiv.setAttribute('data-tooltip', formatTooltip(student));
+        roomEl.textContent = student.hostelRoom;
+        nameEl.textContent = state.nameMode === 'short' ? formatShortName(student.name) : student.name;
+        statusEl.textContent = STATUS_META[statusKey].icon;
+        container.appendChild(fragment);
+    };
+
+    for (const [floor, rooms] of Object.entries(studentsData)) {
         const colDiv = document.createElement('div');
-        colDiv.classList.add('col');
+        colDiv.className = 'col';
 
-        // Create header for each floor
-        const colDivHeader = document.createElement('div');
-        colDivHeader.classList.add('col-header');
-        colDiv.appendChild(colDivHeader);
-
-        // Create header text
-        const colHeader = document.createElement('p');
+        const colHeader = document.createElement('div');
+        colHeader.className = 'col-header avi-truncate';
         colHeader.textContent = `Этаж ${floor}`;
-        colDivHeader.appendChild(colHeader);
+        colDiv.appendChild(colHeader);
 
-        // Create body for each floor
-        const colDivBody = document.createElement('div');
-        colDivBody.classList.add('col-body');
-        colDiv.appendChild(colDivBody);
+        const colBody = document.createElement('div');
+        colBody.className = 'col-body avi-scroll';
+        colDiv.appendChild(colBody);
 
-        const rooms = Object.keys(studentsData[floor]);
-
-        rooms.forEach(room => {
-            const studentsInRooms = studentsData[floor][room];
-            studentsInRooms.forEach(student => {
-                // if (student.id == 0) {
-                //     console.log(student);
-                // }
-
-                const templateContent = studentTemplate.content.cloneNode(true);
-                const studentDiv = templateContent.querySelector('.info');
-
-                if (studentsInRooms.length > 1) {
-                    // Last Student
-                    if (studentsInRooms[studentsInRooms.length - 1].id !== student.id) {
-                        studentDiv.style.borderBottomColor = 'var(--color-blue-3)';
-                    }
-                    // First Student
-                    if (studentsInRooms[0].id !== student.id) {
-                        // studentDiv.querySelector('.student-room').style.color = 'transparent';
-                        studentDiv.querySelector('.student-room').style.color = '#e9e9e9';
-                    }
-
-                    if (state.hideOffline && student.currentStatus !== statuses.online) {
-                        studentDiv.style.display = 'none';
-                    }
-                }
-
-                studentDiv.querySelector('.student-room').textContent = student.hostelRoom;
-                studentDiv.querySelector('.student-name').textContent = student.name;
-                studentDiv.querySelector('.student-name').title = student.name;
-
-                studentDiv.querySelector('.student-name').style.color = 'gray';
-                studentDiv.querySelector('.student-status').textContent = '🟡';
-                studentDiv.querySelector('.student-status').setAttribute('status', statuses.unknown);
-
-                const studentLastEvent = student.lastEvent ? `${student.lastEvent.time} (${student.lastEvent.from} → ${student.lastEvent.to}` : null;
-                const eventTime = student.lastEvent ? Date.parse(String(student.lastEvent.time).replace(' ', 'T')) : NaN;
-                const eventIsFresh = Number.isFinite(eventTime) && (Date.now() - eventTime) <= 14 * 24 * 60 * 60 * 1000 && (Date.now() - eventTime) >= 0;
-                const unknownTooltip = !student.lastEvent
-                    ? '🟡 Статус неизвестен. Событий нет'
-                    : eventIsFresh
-                        ? `🟡 Статус неизвестен. Зона последнего события не распознана: ${studentLastEvent})`
-                        : `🟡 Статус неизвестен. Событий за 14 дней нет. Последнее событие: ${studentLastEvent})`;
-
-                studentDiv.querySelector('.student-status').setAttribute('data-tooltip', unknownTooltip)
-                studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-left", "auto");
-                studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-right", "2em");
-                studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-transform", "none");
-
-                // if (student.name == "fff iii ooo") console.log(`Stud: ${student.name}, Stat: ${student.currentStatus}`);
-
-                if (student.currentStatus === statuses.offline) {
-                    studentDiv.querySelector('.student-status').textContent = '🔴';
-                    // add atrr
-                    studentDiv.querySelector('.student-status').setAttribute('status', statuses.offline);
-                    // studentDiv.querySelector('.student-status').title = `Отсувствует – ${studentLastEvent})`;
-                    studentDiv.querySelector('.student-status').setAttribute('data-tooltip', `${student.name}: Отсутствует – ${studentLastEvent ?? 'Неизвестно, данные отсутствуют'})`);
-                    studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-left", "auto");
-                    studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-right", "2em");
-                    studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-transform", "none");
-                }
-
-                if (student.currentStatus === statuses.online) {
-                    studentDiv.querySelector('.student-name').style.color = 'black';
-                    studentDiv.querySelector('.student-status').textContent = '🟢';
-                    studentDiv.querySelector('.student-status').setAttribute('status', statuses.online);
-                    // studentDiv.querySelector('.student-status').title = `Присутствует – ${studentLastEvent})`;
-                    studentDiv.querySelector('.student-status').setAttribute('data-tooltip', `${student.name}: Присутствует – ${studentLastEvent ?? 'Неизвестно, данные отсутствуют'})`);
-                    studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-left", "auto");
-                    studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-right", "2em");
-                    studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-transform", "none");
-                }
-
-                colDivBody.appendChild(templateContent);
+        const roomGroups = Object.values(rooms);
+        if (state.viewMode === 'columns') {
+            const grid = document.createElement('div');
+            grid.className = 'col-grid';
+            const columns = splitRoomsIntoTwoColumns(roomGroups);
+            columns.forEach((columnGroups) => {
+                const subColumn = document.createElement('div');
+                subColumn.className = 'sub-col';
+                columnGroups.forEach((studentsInRoom) => {
+                    studentsInRoom.forEach((student, index) => appendStudent(subColumn, studentsInRoom, index));
+                });
+                grid.appendChild(subColumn);
             });
-        });
+            colBody.appendChild(grid);
+        } else {
+            roomGroups.forEach((studentsInRoom) => {
+                studentsInRoom.forEach((student, index) => appendStudent(colBody, studentsInRoom, index));
+            });
+        }
 
-        // Append column to the main container
         studentsListElement.appendChild(colDiv);
-    });
-}
-
-/**
- * Изменение размера текста в колонках
- */
-function changeSizeText() {
-    if (state.fontSize < 1.4) {
-        state.fontSize += 0.2;
-    } else {
-        state.fontSize = 0.8; // Reset to default
-    }
-
-    // Устанавливаем CSS переменную в :root (<html>)
-    document.documentElement.style.setProperty('--student-font-size', `${state.fontSize}em`);
-
-    changeSizeTextUI();
-
-    localStorage.setItem('fontSize', parseFloat(state.fontSize));
-}
-
-/**
- * Скрытие оффлайн студентов
- */
-function hideOfflineStudents() {
-    // Просто меняем флаг в объекте state
-    state.hideOffline = !state.hideOffline;
-
-    updateOfflineFilterUI(); // Обновляем UI кнопки
-    renderMonitor();       // Перерисовываем список с новым фильтром
-}
-
-function updateOfflineFilterUI() {
-    const hideIcon = hideOfflineButton.querySelector('.hideStudents');
-    const unhideIcon = hideOfflineButton.querySelector('.unhideStudents');
-
-    if (state.hideOffline) {
-        hideIcon.classList.add('hidden');
-        unhideIcon.classList.remove('hidden');
-        hideOfflineButton.setAttribute('data-tooltip', "Показать всех студентов");
-    } else {
-        hideIcon.classList.remove('hidden');
-        unhideIcon.classList.add('hidden');
-        hideOfflineButton.setAttribute('data-tooltip', "Скрыть ушедших cтудентов");
     }
 }
 
 /**
- * Изменение UI кнопок изменения размера текста
+ * Инициализирует режим списка, SSE-подписку, таймеры и первичную загрузку данных
  */
-function changeSizeTextUI() {
-    const sizePlus = sizeTextButton.querySelector('.sizePlus');
-    const sizeMinus = sizeTextButton.querySelector('.sizeMinus');
-
-    if (state.fontSize <= 0.8) {
-        sizeMinus.classList.add('hidden');
-        sizePlus.classList.remove('hidden');
-    } else if (state.fontSize >= 1.4) {
-        sizePlus.classList.add('hidden');
-        sizeMinus.classList.remove('hidden');
-    }
-
-    sizeTextButton.attributes['data-tooltip'].value = `Изменить размер текста: ${state.fontSize}em`;
-}
-
-function setupTooltipPosition() {
-    document.querySelectorAll('[data-tooltip]').forEach(element => {
-        element.addEventListener('mouseenter', function () {
-            // Убираем таймер скрытия, если мы снова навели курсор
-            if (this.tooltipHideTimer) {
-                clearTimeout(this.tooltipHideTimer);
-                this.tooltipHideTimer = null;
-            }
-
-            setTimeout(() => {
-                const tooltipElement = this;
-                const tooltipText = this.getAttribute('data-tooltip');
-
-                // Создаем временный элемент для измерения ширины тултипа
-                const tempDiv = document.createElement('div');
-                tempDiv.style.visibility = 'hidden';
-                tempDiv.style.position = 'absolute';
-                tempDiv.style.whiteSpace = 'nowrap';
-                tempDiv.style.padding = '5px 10px';
-                tempDiv.style.fontSize = '1em';
-                tempDiv.style.fontFamily = 'Inter';
-                tempDiv.textContent = tooltipText;
-                document.body.appendChild(tempDiv);
-
-                const tooltipWidth = tempDiv.offsetWidth;
-                document.body.removeChild(tempDiv);
-
-                const elementRect = this.getBoundingClientRect();
-                const windowWidth = window.innerWidth;
-
-                // Проверяем, выходит ли тултип за границы
-                const elementCenter = elementRect.left + elementRect.width / 2;
-                const tooltipLeftEdge = elementCenter - tooltipWidth / 2;
-                const tooltipRightEdge = elementCenter + tooltipWidth / 2;
-
-                // Если тултип выходит за границы, корректируем позицию
-                if (tooltipRightEdge >= windowWidth - 32) {
-                    // Выходит за правую границу - двигаем влево
-                    this.style.setProperty('--tooltip-adjusted-left', 'auto');
-                    this.style.setProperty('--tooltip-adjusted-right', '0');
-                    this.style.setProperty('--tooltip-adjusted-transform', 'none');
-                } else if (tooltipLeftEdge <= 32) {
-                    // Выходит за левую границу - двигаем вправо
-                    this.style.setProperty('--tooltip-adjusted-left', '0');
-                    this.style.setProperty('--tooltip-adjusted-transform', 'none');
-                }
-            }, 10);
-        });
-
-        element.addEventListener('mouseleave', function () {
-            // Ждем завершения анимации исчезновения (300ms как в transition)
-            this.tooltipHideTimer = setTimeout(() => {
-                // Сбрасываем стили после завершения анимации
-                this.style.removeProperty('--tooltip-adjusted-left');
-                this.style.removeProperty('--tooltip-adjusted-right');
-                this.style.removeProperty('--tooltip-adjusted-transform');
-                this.tooltipHideTimer = null;
-            }, 300); // Должно совпадать с длительностью transition в CSS
-        });
-    });
-}
-
 function init() {
-    // Проверяем сохраненный размер шрифта в localStorage и устанавливаем его, если он существует
-    const savedSize = localStorage.getItem('fontSize');
-    if (savedSize && savedSize >= 0.8 && savedSize <= 1.4) {
-        state.fontSize = parseFloat(savedSize);
-        document.documentElement.style.setProperty('--student-font-size', `${state.fontSize}em`);
-        changeSizeTextUI();
-    }
+    const savedViewMode = localStorage.getItem('viewMode');
+    applyViewMode(savedViewMode);
+    const savedNameMode = localStorage.getItem('nameMode');
+    applyNameMode(savedNameMode);
 
-    setupTooltipPosition();
-
-    // SSE: сигнал «обновитесь» — сразу перечитываем данные, не ждать 5 минут.
-    // EventSource сам переподключается при обрыве; дублировать соединение не нужно.
-    // 5-минутный поллинг и 12-часовая перезагрузка ниже остаются фолбэком.
+    // SSE: сигнал «обновитесь» — сразу перечитываем данные; 5-мин опрос и 12-ч перезагрузка — фолбэк.
     const eventsSource = new EventSource('/api/events/stream');
     eventsSource.addEventListener('update', () => fetchData());
     window.addEventListener('beforeunload', () => eventsSource.close());
 
-    // Запускаем интервалы обновления данных и перезагрузки страницы
-    setInterval(fetchData, (60 * 1000) * 5); // 5 min
-    setInterval(() => window.location.reload(), (60 * 1000) * 60 * 12); // 12 hours
+    setInterval(fetchData, 5 * 60 * 1000);
+    setInterval(() => window.location.reload(), 12 * 60 * 60 * 1000);
 
-    // Загружаем данные при инициализации
     fetchData();
 }
 

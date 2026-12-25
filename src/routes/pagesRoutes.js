@@ -12,7 +12,6 @@ const routes = express.Router();
 
 // Роут на страницу монитора общежития
 routes.get('/:hostel', async (req, res, next) => {
-    // if (req.params.hostel === 'moroz' || req.params.hostel === 'gorko') {
     if (config.properties.hostelMapping[req.params.hostel]) {
         try {
             let htmlContent = await fs.readFile(dir('views/monitor.html'), 'utf8');
