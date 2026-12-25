@@ -7,9 +7,11 @@ const state = {
     students: [],
     isLoading: false,
     error: null,
+    notice: null,
     lastUpdate: null,
     onlineCount: 0,
     offlineCount: 0,
+    unknownCount: 0,
     totalCount: 0,
     hideOffline: false,
     fontSize: 0.8,
@@ -26,14 +28,30 @@ async function forceUpdate() {
 
     try {
         // Отправляем команду на обновление
-        await fetch('/api/students/update', { method: 'POST' });
+        const updateResponse = await fetch('/api/students/update', { method: 'POST' });
+
+        if (updateResponse.status === 429) {
+            const payload = await updateResponse.json().catch(() => ({}));
+            const retryMin = payload.retryAfterSec ? Math.ceil(payload.retryAfterSec / 60) : '?';
+            state.notice = `⏸ Обновление уже запускалось недавно. Повторить можно через ~${retryMin} мин.`;
+            state.isLoading = false;
+            renderMonitor();
+            return;
+        }
+
+        if (updateResponse.status === 409) {
+            state.notice = '⏳ Обновление уже идёт — ждём его завершения…';
+        } else if (!updateResponse.ok && updateResponse.status !== 202) {
+            throw new Error(`Update request failed: ${updateResponse.status} ${updateResponse.statusText}`);
+        }
 
         // Запоминаем старое время обновления
         const oldLastUpdate = state.lastUpdate ? new Date(state.lastUpdate).getTime() : 0;
 
-        // Ждем, пока данные реально обновятся (максимум 30 секунд)
+        // Ждём смены lastUpdate до 60 с (ручное обновление 256 карточек + события может идти дольше;
+        // по истечении показываем notice, а 5-минутный фоновый опрос продолжит обновлять данные).
         let attempts = 0;
-        const maxAttempts = 30; // 30 попыток по 1 секунде = 30 секунд
+        const maxAttempts = 60;
 
         while (attempts < maxAttempts) {
             await fetchData(); // Получаем текущие данные
@@ -43,6 +61,7 @@ async function forceUpdate() {
             // Если время обновления изменилось - данные обновились!
             if (newLastUpdate > oldLastUpdate) {
                 state.error = null;
+                state.notice = null;
                 break;
             }
 
@@ -52,7 +71,8 @@ async function forceUpdate() {
         }
 
         if (attempts >= maxAttempts) {
-            console.warn('⚠️ Данные не обновились за 30 секунд');
+            state.notice = '⚠️ Обновление длится дольше минуты — посмотрите данные позже';
+            console.warn('⚠️ Данные не обновились за 60 секунд');
         }
     } catch (e) {
         state.error = e;
@@ -94,23 +114,19 @@ async function fetchData() {
         if (!responsePayload.meta || !responsePayload.data) {
             console.warn('!> Invalid response structure:', responsePayload);
             state.error = new Error('Invalid response structure from server');
-        } else if (Object.keys(responsePayload.data).length === 0) {
-            console.warn('!> No students data received (empty hostel?)');
-            state.students = {};
-            state.lastUpdate = responsePayload.meta.lastUpdate;
-            state.error = null;
         } else {
+            if (Object.keys(responsePayload.data).length === 0) {
+                console.warn('!> No students data received (empty hostel?)');
+            }
+            const previousLastUpdate = state.lastUpdate ? new Date(state.lastUpdate).getTime() : 0;
+            const nextLastUpdate = responsePayload.meta.lastUpdate ? new Date(responsePayload.meta.lastUpdate).getTime() : 0;
             state.students = responsePayload.data;
             state.lastUpdate = responsePayload.meta.lastUpdate;
             state.error = null;
-        }
-
-        const allStudentsFlat = Object.values(state.students).flatMap(floor => Object.values(floor).flatMap(room => room));
-        const nullCount = allStudentsFlat.filter(student => student.currentStatus === null).length;
-        const totalCount = allStudentsFlat.length;
-        if (totalCount > 0 && (nullCount / totalCount) > 0.9) {
-            console.warn(`!> 90% студентов имеет статус 'null' (${nullCount}/${totalCount})`);
-            setTimeout(forceUpdate, 1000);
+            // Успешный опрос с новым lastUpdate снимает залипшее уведомление о паузе/ожидании.
+            if (nextLastUpdate > previousLastUpdate) {
+                state.notice = null;
+            }
         }
 
         // console.log(`Updated: ${new Date().toLocaleTimeString()}`);
@@ -147,6 +163,8 @@ function renderMonitor() {
         lastUpdateElement.textContent = 'Нет данных о студентах';
         studentsCountElement.innerHTML = 'Общежитие пустое или данные загружаются...';
         studentsListElement.innerHTML = '<div style="padding:2em;text-align:center;color:gray">📭 Студентов нет</div>';
+    } else if (state.notice) {
+        lastUpdateElement.textContent = state.notice;
     } else {
         lastUpdateElement.innerHTML = state.lastUpdate ? `Последнее обновление: <b>${new Date(state.lastUpdate).toLocaleString()}</b>` : '...';
     }
@@ -156,12 +174,13 @@ function renderMonitor() {
         .filter(student => student.currentStatus === 'online').length;
     state.offlineCount = Object.values(state.students)
         .flatMap(floor => Object.values(floor).flatMap(room => room))
-        .filter(student => student.currentStatus === 'offline' ||
-            student.currentStatus === null).length;
+        .filter(student => student.currentStatus === 'offline').length;
     state.totalCount = state.students ?
         Object.values(state.students)
             .reduce((acc, floor) => acc + Object.values(floor)
                 .reduce((acc, room) => acc + room.length, 0), 0) : 0;
+    // unknown = не online и не offline (включая undefined/null из старого кэша)
+    state.unknownCount = state.totalCount - state.onlineCount - state.offlineCount;
 
     // const studentStatusNullList = Object.values(state.students)
     //     .flatMap(floor => Object.values(floor).flatMap(room => room))
@@ -171,7 +190,7 @@ function renderMonitor() {
     //     studentStatusNullList.forEach(s => console.log(`- ${s.name} (ID: ${s.id}, status: ${s.currentStatus})`));
     // }
 
-    studentsCountElement.innerHTML = `Общее кол-во: <b>${state.totalCount}</b>. Кол-во в здании: <b>${state.onlineCount}</b>. Не в здании: <b>${state.offlineCount}</b>`;
+    studentsCountElement.innerHTML = `Общее кол-во: <b>${state.totalCount}</b>. Кол-во в здании: <b>${state.onlineCount}</b>. Не в здании: <b>${state.offlineCount}</b>. Неизвестно: <b>${state.unknownCount}</b>`;
 
     if (state.students) {
         renderStudentsList(state.students);
@@ -238,16 +257,19 @@ function renderStudentsList(studentsData) {
                 studentDiv.querySelector('.student-name').title = student.name;
 
                 studentDiv.querySelector('.student-name').style.color = 'gray';
-                studentDiv.querySelector('.student-status').textContent = '❓';
-                // if (student.lastEvent) {
-                //     studentDiv.querySelector('.student-status').textContent = '🟡';
-                // }
+                studentDiv.querySelector('.student-status').textContent = '🟡';
                 studentDiv.querySelector('.student-status').setAttribute('status', statuses.unknown);
 
-                const studentLastEvent = student.lastEvent ? `${student?.lastEvent.time} (${student?.lastEvent.from} → ${student?.lastEvent.to}` : 'Неизвестно, данные отсутствуют';
+                const studentLastEvent = student.lastEvent ? `${student.lastEvent.time} (${student.lastEvent.from} → ${student.lastEvent.to}` : null;
+                const eventTime = student.lastEvent ? Date.parse(String(student.lastEvent.time).replace(' ', 'T')) : NaN;
+                const eventIsFresh = Number.isFinite(eventTime) && (Date.now() - eventTime) <= 14 * 24 * 60 * 60 * 1000 && (Date.now() - eventTime) >= 0;
+                const unknownTooltip = !student.lastEvent
+                    ? '🟡 Статус неизвестен. Событий нет'
+                    : eventIsFresh
+                        ? `🟡 Статус неизвестен. Зона последнего события не распознана: ${studentLastEvent})`
+                        : `🟡 Статус неизвестен. Событий за 14 дней нет. Последнее событие: ${studentLastEvent})`;
 
-                // studentDiv.querySelector('.student-status').title = `Требуется уточнение местонахождения студента. Последнее зафиксированное событие: ${studentLastEvent}`;
-                studentDiv.querySelector('.student-status').setAttribute('data-tooltip', `❓ Статус неизвестен (нет событий за 14 дней). Последнее событие: ${studentLastEvent}`)
+                studentDiv.querySelector('.student-status').setAttribute('data-tooltip', unknownTooltip)
                 studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-left", "auto");
                 studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-right", "2em");
                 studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-transform", "none");
@@ -259,7 +281,7 @@ function renderStudentsList(studentsData) {
                     // add atrr
                     studentDiv.querySelector('.student-status').setAttribute('status', statuses.offline);
                     // studentDiv.querySelector('.student-status').title = `Отсувствует – ${studentLastEvent})`;
-                    studentDiv.querySelector('.student-status').setAttribute('data-tooltip', `${student.name}: Отсутствует – ${studentLastEvent})`);
+                    studentDiv.querySelector('.student-status').setAttribute('data-tooltip', `${student.name}: Отсутствует – ${studentLastEvent ?? 'Неизвестно, данные отсутствуют'})`);
                     studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-left", "auto");
                     studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-right", "2em");
                     studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-transform", "none");
@@ -270,7 +292,7 @@ function renderStudentsList(studentsData) {
                     studentDiv.querySelector('.student-status').textContent = '🟢';
                     studentDiv.querySelector('.student-status').setAttribute('status', statuses.online);
                     // studentDiv.querySelector('.student-status').title = `Присутствует – ${studentLastEvent})`;
-                    studentDiv.querySelector('.student-status').setAttribute('data-tooltip', `${student.name}: Присутствует – ${studentLastEvent})`);
+                    studentDiv.querySelector('.student-status').setAttribute('data-tooltip', `${student.name}: Присутствует – ${studentLastEvent ?? 'Неизвестно, данные отсутствуют'})`);
                     studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-left", "auto");
                     studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-right", "2em");
                     studentDiv.querySelector('.student-status').style.setProperty("--tooltip-adjusted-transform", "none");
@@ -419,6 +441,13 @@ function init() {
     }
 
     setupTooltipPosition();
+
+    // SSE: сигнал «обновитесь» — сразу перечитываем данные, не ждать 5 минут.
+    // EventSource сам переподключается при обрыве; дублировать соединение не нужно.
+    // 5-минутный поллинг и 12-часовая перезагрузка ниже остаются фолбэком.
+    const eventsSource = new EventSource('/api/events/stream');
+    eventsSource.addEventListener('update', () => fetchData());
+    window.addEventListener('beforeunload', () => eventsSource.close());
 
     // Запускаем интервалы обновления данных и перезагрузки страницы
     setInterval(fetchData, (60 * 1000) * 5); // 5 min

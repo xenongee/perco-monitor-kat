@@ -55,7 +55,7 @@ function extractStudentHostelFields(fields) {
  */
 function determineStudentStatus(zoneEnter, zoneExit, lastEvent) {
     // console.log('    determineStudentStatus - lastEvent:', lastEvent);
-    lastZone = lastEvent.to;
+    const lastZone = lastEvent.to;
     // console.log('    determineStudentStatus - zoneEnter:', zoneEnter);
     // console.log('    determineStudentStatus - zoneExit:', zoneExit);
     // console.log('    determineStudentStatus - lastEvent.to:', lastZone);
