@@ -50,15 +50,60 @@ async function getStudentsByHostel(req, res) {
  * @param {*} res объект ответа Express
  */
 async function forceUpdate(_, res) {
-    percoService.updateAllData();
+    const attempt = percoService.startManualUpdate();
+
+    if (attempt.status === 'busy') {
+        return res.status(409).json({ message: '⏳ Update already in progress.' });
+    }
+
+    if (attempt.status === 'cooldown') {
+        res.set('Retry-After', String(attempt.retryAfterSec));
+        return res.status(429).json({
+            message: '⏸ Manual update is on cooldown.',
+            retryAfterSec: attempt.retryAfterSec
+        });
+    }
+
     res.status(202).json({ message: '✅ Update started in background.' });
 }
 
-// TEMP:
-// async function handleEvent (req, res) {
-//     percoService.updateFromHandler(req.body);
-//     res.status(202).json({ message: '✅ Event handled.' });
-// }
+/**
+ * Obrabotka vodyashchego push-sobytiya PERCo (POST /api/event).
+ * Bystryy 200 do tyazhyolykh operatsiy: telo parses sinkhronno,
+ * primenenie sobytiya idyot fonom. Oshibki parsknya — 400, log without PII.
+ * @param {Object} req - Express request object
+ * @param {Object} res - Express response object
+ */
+function handleEvent(req, res) {
+    let payload;
 
-// Экспортируем функцию для получения списка студентов по общежитию
-module.exports = { getStudentsByHostel, forceUpdate };
+    try {
+        // Telo PERCo — application/x-www-form-urlencoded s syrym JSON vnutri;
+        // marshrutnyy express.text() otdyot ego kak stroku (sm. apiRoutes.js).
+        if (typeof req.body !== 'string') {
+            throw new Error('Event body is not a raw JSON string');
+        }
+        payload = JSON.parse(req.body);
+    } catch (e) {
+        return res.status(400).json({ message: '❌ Malformed event body.' });
+    }
+
+    res.status(200).json({ message: '✅ Event accepted.' });
+
+    percoService.applyExternalEvent(payload).catch((e) => {
+        console.error('❌ Event handling failed:', e.message);
+    });
+}
+
+/**
+ * SSE-поток /api/events/stream (задача 005): сигнал «обновитесь» после записи данных.
+ * Данные студентов не транслируются; клиент чистится по close (в addSseClient).
+ * @param {Object} req - объект запроса Express
+ * @param {Object} res - объект ответа Express
+ */
+function eventsStream(req, res) {
+    percoService.addSseClient(res);
+}
+
+// Экспортируем функции контроллера API
+module.exports = { getStudentsByHostel, forceUpdate, handleEvent, eventsStream };

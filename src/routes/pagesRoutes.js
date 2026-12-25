@@ -2,7 +2,6 @@
  * Роуты для страниц приложения
  * Обрабатывают запросы к страницам приложения
  */
-const { route } = require('./apiRoutes');
 const { dir } = require('../utils/helpers');
 const { config, statuses } = require('../config');
 const fs = require('fs').promises;

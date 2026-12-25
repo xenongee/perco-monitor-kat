@@ -1,0 +1,33 @@
+dir: ./docs/tasks
+
+phases:
+  - id: wave-1
+    name: "Волна 1: приёмник событий и запись статусов"
+  - id: wave-2
+    name: "Волна 2: realtime и гибридный опрос"
+  - id: wave-3
+    name: "Волна 3: настройка PERCo и документация"
+
+scopes:
+  api:
+    paths:
+      - src/routes/apiRoutes.js
+      - src/controllers/apiController.js
+  perco:
+    paths:
+      - src/services/percoService.js
+      - src/config.js
+      - src/utils/helpers.js
+  db:
+    paths:
+      - src/services/dbService.js
+  frontend:
+    paths:
+      - static/js/studentsRender.js
+      - views/monitor.html
+  entry:
+    paths:
+      - src/index.js
+  tools:
+    paths:
+      - tools/perco-test-server.js
