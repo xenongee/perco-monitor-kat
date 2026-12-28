@@ -13,6 +13,7 @@ const routes = express.Router();
 // Роут на страницу монитора общежития
 routes.get('/:hostel', async (req, res, next) => {
     if (config.properties.hostelMapping[req.params.hostel]) {
+        if (req.originalUrl.split('?')[0] !== '/' + req.params.hostel) return res.redirect('/' + req.params.hostel);
         try {
             let htmlContent = await fs.readFile(dir('views/monitor.html'), 'utf8');
             const clientConfig = { statuses: statuses };
@@ -22,7 +23,7 @@ routes.get('/:hostel', async (req, res, next) => {
                     window.APP_CONFIG = ${JSON.stringify(clientConfig)};
                 </script>
             `
-            htmlContent = htmlContent.replace('</body>', `${injectScript}</body>`);
+            htmlContent = htmlContent.replace('</head>', `${injectScript}</head>`);
 
             res.send(htmlContent);
         } catch (e) {

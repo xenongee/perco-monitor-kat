@@ -7,6 +7,7 @@ const RECONCILE_MIN_DAYS = 4;
 const UNKNOWN_LOOKUP_START_DATE = '2024-01-01';
 const UNKNOWN_LOOKUP_CONCURRENCY = 4;
 const DIRTY_RETRY_DELAYS_MS = [5000, 15000, 30000, 60000];
+const RECENT_EVENTS_LIMIT = 10;
 
 /**
  * Класс для работы с API PERCo-Web
@@ -23,6 +24,7 @@ class PercoService {
 
         this.studentsData = new Map();
         this.isUpdating = false;
+        this._initDone = false;
         this.lastManualUpdateStart = 0;
         this._activeLockKind = null;
         this._lastReconcileAt = null;
@@ -41,8 +43,8 @@ class PercoService {
         // Общая очередь записи кэша: все вызовы dbService.write() сериализованы,
         // снимок берётся в момент выполнения шага очереди.
         this._writeQueue = Promise.resolve();
-        // id уже применённых событий прохода — дедупликация в памяти процесса.
-        this._seenEventIds = new Set();
+        // Последние принятые push-события по общежитиям (только в памяти, на диск не пишутся).
+        this._recentEvents = new Map();
         // Плановые триггеры, отложенные на время занятого лока: 'roster' | 'events'.
         this._pendingScheduled = new Set();
         // Single-flight перевыпуск токена: общий промис на весь сбой 401.
@@ -110,6 +112,7 @@ class PercoService {
         // при занятом локе тик откладывается (один отложенный запуск), а не пропускается до следующего периода.
         setInterval(() => this._triggerScheduled('roster'), config.rosterSyncMs);
         setInterval(() => this._triggerScheduled('events'), config.eventsSyncMs);
+        this._initDone = true;
     }
 
     /**
@@ -518,7 +521,7 @@ class PercoService {
                 const foundDorm = toStoredEvent(dormResponse && Array.isArray(dormResponse.rows) ? dormResponse.rows[0] : null);
                 if (foundDorm) {
                     const existing = current.lastEvent;
-                    if (helper.isNewerEvent(foundDorm.time, existing && existing.time)) {
+                    if (!helper.isDormEvent(this.zones.enter, existing) || helper.isNewerEvent(foundDorm.time, existing && existing.time)) {
                         current.lastEvent = foundDorm;
                         this.changeSeq += 1;
                         const nextStatus = helper.determineFreshStudentStatus(
@@ -641,7 +644,7 @@ class PercoService {
      * @returns {{status: 'started'|'busy'|'cooldown', retryAfterSec?: number}}
      */
     startManualUpdate() {
-        if (this.isUpdating) {
+        if (!this._initDone || this.isUpdating) {
             return { status: 'busy' };
         }
 
@@ -741,6 +744,7 @@ class PercoService {
      * @returns {Promise<void>}
      */
     async _runFullUpdate() {
+        if (this.isUpdating) return;
         console.log('⏳ Starting full update (roster + events)...');
 
         try {
@@ -1048,15 +1052,25 @@ class PercoService {
             return;
         }
 
-        if (payload.id != null && this._seenEventIds.has(payload.id)) {
-            console.log('⚠️ Event rejected: duplicate');
-            return;
-        }
-
         student.lastEvent = appliedEvent;
         student.currentStatus = helper.determineFreshStudentStatus(this.zones.enter, this.zones.exit, appliedEvent, this.daysToCheck);
         delete student.lastAnyEvent;
-        if (payload.id != null) this._seenEventIds.add(payload.id);
+
+        // Лента последних push-проходов общежития для тултипа «Всего» (только в памяти).
+        const hostelKey = this.zones.enter.find((name) => String(student.hostel || '').startsWith(name));
+        if (hostelKey) {
+            const recent = this._recentEvents.get(hostelKey) || [];
+            recent.unshift({
+                hostelRoom: student.hostelRoom,
+                name: student.name,
+                time: appliedEvent.time,
+                from: appliedEvent.from,
+                to: appliedEvent.to,
+            });
+            recent.sort((a, b) => helper.parseEventTime(b.time) - helper.parseEventTime(a.time));
+            this._recentEvents.set(hostelKey, recent.slice(0, RECENT_EVENTS_LIMIT));
+        }
+
         this.changeSeq += 1;
         this.broadcastUpdate();
 
@@ -1125,6 +1139,15 @@ class PercoService {
     getStudents(hostelName) {
         const studentsDataArray = Array.from(this.studentsData.values());
         return studentsDataArray.filter(student => String(student.hostel || '').startsWith(hostelName));
+    }
+
+    /**
+     * Возвращает последние принятые push-события указанного общежития из памяти.
+     * @param {string} hostelName - Название общежития
+     * @returns {Array<object>}
+     */
+    getRecentEvents(hostelName) {
+        return this._recentEvents.get(hostelName) || [];
     }
 }
 

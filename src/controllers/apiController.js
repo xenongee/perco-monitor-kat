@@ -33,7 +33,8 @@ async function getStudentsByHostel(req, res) {
                 updateKind,
                 counts
             },
-            data: helper.structureStudentsByFloorAndRooms(studentData)
+            data: helper.structureStudentsByFloorAndRooms(studentData),
+            recentEvents: percoService.getRecentEvents(hostelName)
         };
 
         res.set('Cache-Control', 'no-cache, no-store, must-revalidate');

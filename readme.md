@@ -10,7 +10,7 @@
 
 1. Установите зависимости:
    ```bash
-   npm install
+   npm ci
    ```
 2. Скопируйте шаблон `.env.example` в `.env` в корне проекта (`cp .env.example .env`) и укажите параметры подключения:
    - `PERCO_URL` — базовый адрес PERCo-Web API

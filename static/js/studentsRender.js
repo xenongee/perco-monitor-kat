@@ -4,6 +4,7 @@
 const statuses = window.APP_CONFIG.statuses;
 const state = {
     students: null,
+    recentEvents: [],
     isLoading: false,
     error: null,
     notice: null,
@@ -104,6 +105,7 @@ async function fetchData() {
             const previousLastUpdate = state.lastUpdate ? new Date(state.lastUpdate).getTime() : 0;
             const nextLastUpdate = meta.lastUpdate ? new Date(meta.lastUpdate).getTime() : 0;
             state.students = responsePayload.data;
+            state.recentEvents = Array.isArray(responsePayload.recentEvents) ? responsePayload.recentEvents : [];
             state.counts = meta.counts || { total: 0, online: 0, offline: 0, unknown: 0 };
             state.lastUpdate = meta.lastUpdate;
             state.serverUpdating = Boolean(meta.isUpdating);
@@ -213,29 +215,15 @@ function buildUnknownListText(studentsData) {
 }
 
 /**
- * Собирает текст тултипа с последними событиями студентов.
- * @param {Object} studentsData студенты, сгруппированные по этажам и комнатам
- * @param {number} limit максимальное число событий
- * @returns {string} построчный текст тултипа или пустая строка
+ * Собирает текст тултипа бейджа «Всего» из последних push-проходов общежития.
+ * @param {Array<Object>} recentEvents последние принятые push-события общежития
+ * @returns {string} текст тултипа или пустая строка, если событий нет
  */
-function buildRecentEventsText(studentsData, limit = 10) {
-    if (!studentsData) return '';
-    const events = [];
-    for (const rooms of Object.values(studentsData)) {
-        for (const studentsInRoom of Object.values(rooms)) {
-            for (const student of studentsInRoom) {
-                if (!student || !student.lastEvent) continue;
-                const eventTime = parseTime(student.lastEvent.time);
-                if (!Number.isFinite(eventTime)) continue;
-                events.push({ student, event: student.lastEvent, eventTime });
-            }
-        }
-    }
-    return events
-        .sort((a, b) => b.eventTime - a.eventTime)
-        .slice(0, limit)
-        .map(({ student, event: ev }) =>
-            `${student.hostelRoom} — ${student.name}\n${formatEventTimeDisplay(ev.time)} (${ev.from} → ${ev.to})`)
+function buildRecentEventsText(recentEvents) {
+    if (!Array.isArray(recentEvents) || recentEvents.length === 0) return '';
+    return recentEvents
+        .map((ev) =>
+            `${ev.hostelRoom} — ${ev.name}\n${formatEventTimeDisplay(ev.time)} (${ev.from} → ${ev.to})`)
         .join('\n\n');
 }
 
@@ -307,7 +295,7 @@ function renderMonitor() {
     hideStaleTooltip();
 
     const totalBadge = studentsCountElement.querySelector('.avi-badge:not([data-tone])');
-    const recentText = buildRecentEventsText(state.students);
+    const recentText = buildRecentEventsText(state.recentEvents);
     if (totalBadge && recentText) {
         totalBadge.classList.add('avi-tooltip');
         totalBadge.setAttribute('tabindex', '0');

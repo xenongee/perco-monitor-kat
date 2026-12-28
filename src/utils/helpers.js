@@ -206,7 +206,6 @@ module.exports = {
     extractStudentHostelFields,
     parseEventTime,
     isNewerEvent,
-    isFreshEvent,
     isDormEvent,
     determineFreshStudentStatus,
     structureStudentsByFloorAndRooms,

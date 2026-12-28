@@ -42,9 +42,9 @@
 - UI: вендорированный `aviakat-style` 2.0.8 в `static/vendor/aviakat-style/`;
   файлы поставки не править руками.
 - `src/routes/pagesRoutes.js` инъектит `<script>window.APP_CONFIG = ...</script>`
-  перед `</body>` в `views/monitor.html`.
-- Ассеты подключены относительно (`static/...`), страница монитора работает
-  только в корне URL (`/:hostel`).
+  перед `</head>` в `views/monitor.html`.
+- Ассеты подключены от корня (`/static/...`), страница монитора работает
+  в корне URL (`/:hostel`).
 
 ## Секреты и персональные данные (PII)
 - Обязательные ключи `.env`: `PERCO_URL`, `PERCO_LOGIN`, `PERCO_PASSWORD`.
