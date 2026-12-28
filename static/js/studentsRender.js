@@ -25,6 +25,7 @@ const viewModeButton = document.querySelector('.view-mode');
 const nameModeButton = document.querySelector('.name-mode');
 const selectedHostel = window.location.pathname.substring(1);
 let fetchSeq = 0;
+let renderedListSnapshot = null;
 
 const STATUS_META = {
     [statuses.online]: { icon: '🟢', label: 'Присутствует' },
@@ -255,7 +256,7 @@ function hideStaleTooltip() {
 function renderMonitor() {
     const hasStudents = Boolean(state.students && Object.keys(state.students).length > 0);
 
-    const isUpdating = state.isLoading || state.serverUpdating;
+    const isUpdating = !state.error && (state.isLoading || state.serverUpdating);
     updateButton.classList.toggle('updating', isUpdating);
     const updateIcon = updateButton.querySelector('.i');
     if (updateIcon) {
@@ -267,6 +268,7 @@ function renderMonitor() {
         if (!hasStudents) {
             hideStaleTooltip();
             studentsListElement.innerHTML = '';
+            renderedListSnapshot = null;
         }
         return;
     }
@@ -292,6 +294,7 @@ function renderMonitor() {
         hideStaleTooltip();
         studentsCountElement.textContent = 'Общежитие пустое или данные загружаются...';
         studentsListElement.innerHTML = '<div class="empty-state">Студентов нет</div>';
+        renderedListSnapshot = null;
         return;
     }
 
@@ -319,6 +322,17 @@ function renderMonitor() {
         unknownBadge.setAttribute('data-tooltip', unknownText);
     }
 
+    renderStudentsListIfChanged();
+}
+
+/**
+ * Перерисовывает список только при изменении данных или режима отображения,
+ * чтобы не сбрасывать прокрутку на каждом ответе fetchData().
+ */
+function renderStudentsListIfChanged() {
+    const snapshot = JSON.stringify(state.students) + '\u0000' + state.viewMode + '\u0000' + state.nameMode;
+    if (snapshot === renderedListSnapshot) return;
+    renderedListSnapshot = snapshot;
     renderStudentsList(state.students);
 }
 
@@ -382,7 +396,7 @@ function toggleViewMode() {
     applyViewMode(state.viewMode === 'list' ? 'columns' : 'list');
     localStorage.setItem('viewMode', state.viewMode);
     if (state.students && Object.keys(state.students).length > 0) {
-        renderStudentsList(state.students);
+        renderStudentsListIfChanged();
     } else {
         renderMonitor();
     }
@@ -406,7 +420,7 @@ function toggleNameMode() {
     applyNameMode(state.nameMode === 'full' ? 'short' : 'full');
     localStorage.setItem('nameMode', state.nameMode);
     if (state.students && Object.keys(state.students).length > 0) {
-        renderStudentsList(state.students);
+        renderStudentsListIfChanged();
     } else {
         renderMonitor();
     }
@@ -489,12 +503,24 @@ function init() {
     const savedNameMode = localStorage.getItem('nameMode');
     applyNameMode(savedNameMode);
 
-    // SSE: сигнал «обновитесь» — сразу перечитываем данные; 5-мин опрос и 12-ч перезагрузка — фолбэк.
+    // SSE: сигнал «обновитесь» — сразу перечитываем данные; повторный open лечит пропущенный сигнал,
+    // 10-с опрос страхует во время серверного обновления, 5-мин опрос и 12-ч перезагрузка — фолбэк.
     const eventsSource = new EventSource('/api/events/stream');
+    let firstSseOpen = true;
     eventsSource.addEventListener('update', () => fetchData());
+    eventsSource.addEventListener('open', () => {
+        if (firstSseOpen) {
+            firstSseOpen = false;
+        } else {
+            fetchData();
+        }
+    });
     window.addEventListener('beforeunload', () => eventsSource.close());
 
     setInterval(fetchData, 5 * 60 * 1000);
+    setInterval(() => {
+        if (state.serverUpdating && !state.isLoading) fetchData();
+    }, 10 * 1000);
     setInterval(() => window.location.reload(), 12 * 60 * 60 * 1000);
 
     fetchData();

@@ -6,6 +6,7 @@ const MAX_EVENT_PAGES = 50;
 const RECONCILE_MIN_DAYS = 4;
 const UNKNOWN_LOOKUP_START_DATE = '2024-01-01';
 const UNKNOWN_LOOKUP_CONCURRENCY = 4;
+const DIRTY_RETRY_DELAYS_MS = [5000, 15000, 30000, 60000];
 
 /**
  * Класс для работы с API PERCo-Web
@@ -28,6 +29,15 @@ class PercoService {
         this.lastSuccessfulUpdate = null;
         this.daysToCheck = 14;
 
+        // Единственный писатель кэша: версия снимка и флаг незаписанных изменений.
+        this.changeSeq = 0;
+        this.persistedVersion = 0;
+        this.pendingPersist = false;
+        this._cacheRecoveryPending = false;
+        this._dirtyRetryTimer = null;
+        this._dirtyBackoffIndex = 0;
+        this._writePending = false;
+        this._queuedWriteVersion = null;
         // Общая очередь записи кэша: все вызовы dbService.write() сериализованы,
         // снимок берётся в момент выполнения шага очереди.
         this._writeQueue = Promise.resolve();
@@ -40,16 +50,18 @@ class PercoService {
         // Реестр SSE-клиентов (GET /api/events/stream): res -> cleanup() (без утечки heartbeat).
         this._sseClients = new Map();
 
-        this.init();
+        this.init().catch((e) => {
+            console.error('❌ Init failed:', e.message);
+        });
     }
 
     /**
      * Вид фонового обновления для клиента: 'full' | 'events' | 'roster' | null.
-     * Короткая запись push-события ('push') наружу не показывается.
+     * Push-событие больше не захватывает лок, поэтому отдельного скрытия не требуется.
      * @returns {'full'|'events'|'roster'|null}
      */
     get activeUpdateKind() {
-        return this._activeLockKind === 'push' ? null : this._activeLockKind;
+        return this._activeLockKind;
     }
 
     /**
@@ -57,26 +69,41 @@ class PercoService {
      * Загружает предыдущие данные о студентах из файла и запускает процесс обновления
      */
     async init() {
-        this.studentsData = await dbService.read();
-        console.log(`✅ Previous students data loaded from file. Total students: ${this.studentsData.size}`);
+        try {
+            this.studentsData = await dbService.read();
+        } catch (e) {
+            // При битом кэше не логируем содержимое и не берём его mtime:
+            // файл будет заменён только после успешного полного цикла.
+            console.error(`❌ Failed to read students cache: ${e.code || 'UNKNOWN'}`);
+            this._cacheRecoveryPending = true;
+            this.pendingPersist = true;
+            this.studentsData = new Map();
+        }
 
-        const fileStat = await dbService.getStat().catch(() => null);
-
-        if (this.studentsData.size === 0) {
-            // Файла нет (или он пуст) — истории статусов нет, только отчёт о проходах
-            // даст начальные статусы; полный цикл сам создаст students.db.json.
-            console.log('📭 No cached students — full update from pass report on startup');
+        if (this._cacheRecoveryPending) {
+            console.log('🛠️ Corrupted cache — starting full update without overwriting the file until it succeeds');
             this._runFullUpdate();
         } else {
-            // Мгновенно отдаём кэш с его mtime, пересчитываем статусы только в памяти
-            // (не затираем сохранённый lastEvent и не двигаем lastSuccessfulUpdate до сверки),
-            // а затем актуализируем события фоновым reconcileEvents().
-            if (fileStat) {
-                this.lastSuccessfulUpdate = fileStat.mtime;
+            console.log(`✅ Previous students data loaded from file. Total students: ${this.studentsData.size}`);
+
+            const fileStat = await dbService.getStat().catch(() => null);
+
+            if (this.studentsData.size === 0) {
+                // Файла нет (или он пуст) — истории статусов нет, только отчёт о проходах
+                // даст начальные статусы; полный цикл сам создаст students.db.json.
+                console.log('📭 No cached students — full update from pass report on startup');
+                this._runFullUpdate();
+            } else {
+                // Мгновенно отдаём кэш с его mtime, пересчитываем статусы только в памяти
+                // (не затираем сохранённый lastEvent и не двигаем lastSuccessfulUpdate до сверки),
+                // а затем актуализируем события фоновым reconcileEvents().
+                if (fileStat) {
+                    this.lastSuccessfulUpdate = fileStat.mtime;
+                }
+                this._normalizeStatuses();
+                console.log('🔁 Cache loaded — starting background events reconcile on startup');
+                this.reconcileEvents();
             }
-            this._normalizeStatuses();
-            console.log('🔁 Cache loaded — starting background events reconcile on startup');
-            this.reconcileEvents();
         }
 
         // Плановые триггеры: ростер каждые ROSTER_SYNC_HOURS, события каждые EVENTS_SYNC_HOURS;
@@ -89,10 +116,8 @@ class PercoService {
      * Пересчитывает currentStatus в памяти по сохранённому lastEvent текущими
      * правилами (без записи на диск и без затирания lastEvent — историю обновит
      * фоновый reconcileEvents()).
-     * @returns {{changed: number}} число студентов с изменившимся статусом
      */
     _normalizeStatuses() {
-        let changed = 0;
         const now = Date.now();
         for (const student of this.studentsData.values()) {
             const next = helper.determineFreshStudentStatus(
@@ -104,10 +129,8 @@ class PercoService {
             );
             if (student.currentStatus !== next) {
                 student.currentStatus = next;
-                changed++;
             }
         }
-        return { changed };
     }
 
     /**
@@ -165,7 +188,7 @@ class PercoService {
 
             try {
                 responseBody = JSON.parse(responseText);
-            } catch (e) {
+            } catch {
                 responseBody = { raw: responseText }
             }
 
@@ -262,8 +285,7 @@ class PercoService {
         // Базовый список студентов
         const studentsListRawData = studentsListResponse.map(row => ({
             id: row.id,
-            name: [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(' '),
-            division: [row.division_id, row.division_name]
+            name: [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(' ')
         }));
 
         // Пакетное получение дополнительных сведений о каждом студенте
@@ -415,8 +437,9 @@ class PercoService {
 
     /**
      * Точечно догружает последний проход для студентов со статусом unknown:
-     * запрос по общежитиям (rooms) заполняет lastEvent, запрос без rooms —
-     * справочный lastAnyEvent, если он новее. Статус не меняет; ошибка одного
+     * запрос по общежитиям (rooms) заполняет lastEvent и, если проход свежий
+     * (не старше daysToCheck), пересчитывает статус и удаляет lastAnyEvent;
+     * иначе запрос без rooms даёт справочный lastAnyEvent. Ошибка одного
      * пользователя не роняет цикл.
      * @param {Array<number>} ids - id студентов-кандидатов
      * @returns {Promise<void>}
@@ -488,12 +511,28 @@ class PercoService {
                     continue;
                 }
 
-                if (current.lastEvent === undefined) current.lastEvent = null;
+                if (current.lastEvent === undefined) {
+                    current.lastEvent = null;
+                    this.changeSeq += 1;
+                }
                 const foundDorm = toStoredEvent(dormResponse && Array.isArray(dormResponse.rows) ? dormResponse.rows[0] : null);
                 if (foundDorm) {
                     const existing = current.lastEvent;
                     if (helper.isNewerEvent(foundDorm.time, existing && existing.time)) {
                         current.lastEvent = foundDorm;
+                        this.changeSeq += 1;
+                        const nextStatus = helper.determineFreshStudentStatus(
+                            this.zones.enter,
+                            this.zones.exit,
+                            foundDorm,
+                            this.daysToCheck
+                        );
+                        if (nextStatus !== statuses.unknown) {
+                            current.currentStatus = nextStatus;
+                            delete current.lastAnyEvent;
+                            this.changeSeq += 1;
+                            continue;
+                        }
                     }
                 }
 
@@ -503,6 +542,7 @@ class PercoService {
                     && helper.isNewerEvent(foundAny.time, current.lastEvent && current.lastEvent.time)
                     ? foundAny
                     : null;
+                this.changeSeq += 1;
             }
         };
 
@@ -515,19 +555,80 @@ class PercoService {
     }
 
     /**
-     * Ставит запись кэша в общую очередь промисов.
+     * Есть ли незаписанные изменения в памяти.
+     * @returns {boolean}
+     */
+    _isDirty() {
+        return this.pendingPersist || this.persistedVersion < this.changeSeq;
+    }
+
+    /**
+     * Один отложенный повтор записи при dirty: 5s → 15s → 30s → 60s → 60s…
+     * Не двигает метки сверки и не запускается при recovery-ожидании.
+     */
+    _scheduleDirtyRetry() {
+        if (this._dirtyRetryTimer || this._cacheRecoveryPending) return;
+        const delay = DIRTY_RETRY_DELAYS_MS[Math.min(this._dirtyBackoffIndex, DIRTY_RETRY_DELAYS_MS.length - 1)];
+        this._dirtyBackoffIndex += 1;
+        this._dirtyRetryTimer = setTimeout(() => {
+            this._dirtyRetryTimer = null;
+            if (this._isDirty()) this._queueWrite();
+        }, delay);
+        if (typeof this._dirtyRetryTimer.unref === 'function') this._dirtyRetryTimer.unref();
+    }
+
+    /**
+     * Успешная запись сбрасывает backoff и единственный таймер повтора.
+     */
+    _resetDirtyRetry() {
+        if (this._dirtyRetryTimer) {
+            clearTimeout(this._dirtyRetryTimer);
+            this._dirtyRetryTimer = null;
+        }
+        this._dirtyBackoffIndex = 0;
+    }
+
+    /**
+     * Ставит запись кэша в общую очередь промисов с версией снимка.
      * Все вызовы dbService.write() в сервисе идут только через неё: параллельные
      * писатели (фоновый цикл и обработчик событий) не смешивают снимки файла.
-     * Резолвится признаком успеха: очередь никогда не реджектит (следующий писатель
-     * не ломается), но вызывающий двигает таймер/SSE-сигнал только при успехе записи.
-     * @returns {Promise<boolean>} true — кэш записан, false — запись упала
+     * Резолвится признаком успеха именно своей записи; очередь никогда не реджектит.
+     * @param {{allowRecovery?: boolean}} [options]
+     * @returns {Promise<boolean>} true — кэш записан, false — запись упала или подавлена
      */
-    _queueWrite() {
+    _queueWrite({ allowRecovery = false } = {}) {
+        if (this._cacheRecoveryPending && !allowRecovery) {
+            return Promise.resolve(false);
+        }
+        const requestedVersion = this.changeSeq;
+        if (!allowRecovery && this._writePending && this._queuedWriteVersion === requestedVersion) {
+            return this._writeQueue;
+        }
+        this._writePending = true;
+        this._queuedWriteVersion = Math.max(this._queuedWriteVersion ?? 0, requestedVersion);
+
         const result = this._writeQueue
-            .then(() => dbService.write(this.studentsData))
-            .then(() => true, (e) => {
+            .then(() => {
+                const snapshotVersion = this.changeSeq;
+                this._queuedWriteVersion = Math.max(this._queuedWriteVersion ?? 0, snapshotVersion);
+                return dbService.write(this.studentsData).then(() => snapshotVersion);
+            })
+            .then((snapshotVersion) => {
+                this.persistedVersion = Math.max(this.persistedVersion, snapshotVersion);
+                if (this.persistedVersion >= this.changeSeq) this.pendingPersist = false;
+                // Единственный владелец снятия recovery-флага — до планирования follow-up.
+                if (allowRecovery) this._cacheRecoveryPending = false;
+                this._resetDirtyRetry();
+                if (this.changeSeq > snapshotVersion) this._queueWrite();
+                return true;
+            }, (e) => {
                 console.error('❌ Cache write failed:', e.message);
+                this.pendingPersist = true;
+                this._scheduleDirtyRetry();
                 return false;
+            })
+            .finally(() => {
+                if (this._writeQueue === result) this._writePending = false;
             });
         this._writeQueue = result;
         return result;
@@ -647,7 +748,21 @@ class PercoService {
                 // Снимок до всех await цикла: push-события во время ростера тоже защищены.
                 const lastEventRefs = this._snapshotLastEventRefs();
                 await this._syncRosterWork();
-                await this._reconcileEventsWork(lastEventRefs);
+                // Ростер уже изменил память: сигналим вкладкам, не снимая лок 'full'
+                // (meta.isUpdating остаётся true до конца сверки).
+                this.broadcastUpdate();
+                // Merge ростера изменил память — помечаем незаписанные изменения;
+                // плановый syncRoster() этого не делает.
+                this.changeSeq += 1;
+                this.pendingPersist = true;
+                const written = await this._reconcileEventsWork(lastEventRefs, this.daysToCheck, { allowRecovery: true });
+                if (!written) {
+                    if (this._cacheRecoveryPending) {
+                        console.warn('⚠️ Full update cache write did not succeed; recovery flag kept');
+                    } else {
+                        console.warn('⚠️ Full update cache write did not succeed; deferred dirty-retry will persist memory');
+                    }
+                }
             }, 'full');
         } catch (e) {
             console.error('❌ An error occurred during full data update:', e);
@@ -760,10 +875,12 @@ class PercoService {
      * Запись файла, обновление _lastReconcileAt и lastSuccessfulUpdate.
      * @param {Map<number, object>} lastEventRefs - снимок ссылок lastEvent до старта цикла
      * @param {number} [daysToFetch=this.daysToCheck] - глубина окна отчёта в днях
-     * @returns {Promise<void>}
+     * @param {{allowRecovery?: boolean}} [options]
+     * @returns {Promise<boolean>} true — явная запись кэша успешна
      */
-    async _reconcileEventsWork(lastEventRefs, daysToFetch = this.daysToCheck) {
+    async _reconcileEventsWork(lastEventRefs, daysToFetch = this.daysToCheck, { allowRecovery = false } = {}) {
         const lastEvents = await this._processLastEvents(daysToFetch);
+        let fieldsChanged = false;
 
         // Применяем последние события; отчёт PERCo авторитетен при равном времени,
         // чтобы исправлять перевёрнутые push-события за ту же секунду.
@@ -802,6 +919,7 @@ class PercoService {
             studentEntry.lastEvent = nextEvent;
             studentEntry.currentStatus = nextStatus;
             delete studentEntry.lastAnyEvent;
+            fieldsChanged = true;
         }
 
         // Студенты без события в выборке за daysToFetch: при коротком окне статус
@@ -817,19 +935,26 @@ class PercoService {
                 }
                 if (studentEntry.lastEvent === undefined) {
                     studentEntry.lastEvent = null;
+                    fieldsChanged = true;
                 }
                 if (daysToFetch < this.daysToCheck) {
-                    studentEntry.currentStatus = helper.determineFreshStudentStatus(
+                    const nextStatus = helper.determineFreshStudentStatus(
                         this.zones.enter,
                         this.zones.exit,
                         studentEntry.lastEvent,
                         this.daysToCheck
                     );
-                } else {
+                    if (studentEntry.currentStatus !== nextStatus) {
+                        studentEntry.currentStatus = nextStatus;
+                        fieldsChanged = true;
+                    }
+                } else if (studentEntry.currentStatus !== statuses.unknown) {
                     studentEntry.currentStatus = statuses.unknown;
+                    fieldsChanged = true;
                 }
             }
         }
+        if (fieldsChanged) this.changeSeq += 1;
 
         // Точечная догрузка последнего прохода для unknown без свежего события:
         // push, обновивший lastEvent во время цикла, пропускаем (ссылка изменилась).
@@ -844,9 +969,8 @@ class PercoService {
         await this._lookupLastPassesForUnknown(unknownLookupIds);
 
         // Сохраняем обновленный кэш в файл через общую очередь записи.
-        // Таймер и SSE-сигнал — только при успешной записи: иначе клиенты по SSE
-        // мгновенно перечитали бы устаревший файл со свежим lastUpdate.
-        const written = await this._queueWrite();
+        // lastSuccessfulUpdate и _lastReconcileAt двигаются только при успехе этой явной записи.
+        const written = await this._queueWrite({ allowRecovery });
         if (written) {
             this._lastReconcileAt = Date.now();
             this.lastSuccessfulUpdate = new Date();
@@ -863,12 +987,14 @@ class PercoService {
         console.log(`✅ Update finished. -> 'unknown' status: ${unknownCount}/${this.studentsData.size} (~${unknownPct}%)`);
 
         console.log("");
+        return written;
     }
 
     /**
      * Применение входящего push-события прохода PERCo.
      * Валидация на каждой записи до изменения состояния; принятое событие
-     * обновляет одного студента и пишет кэш через общую очередь записи.
+     * синхронно обновляет память и сразу рассылает SSE, а диск догоняет
+     * через версионированную очередь записи без блокировки лока обновления.
      * lastSuccessfulUpdate не двигает (это не полный цикл обновления).
      * @param {Object} payload - разобранное JSON-тело события PERCo
      */
@@ -927,42 +1053,16 @@ class PercoService {
             return;
         }
 
-        const prevLastEvent = student.lastEvent;
-        const prevStatus = student.currentStatus;
-        const prevLastAnyEvent = student.lastAnyEvent;
         student.lastEvent = appliedEvent;
         student.currentStatus = helper.determineFreshStudentStatus(this.zones.enter, this.zones.exit, appliedEvent, this.daysToCheck);
         delete student.lastAnyEvent;
+        if (payload.id != null) this._seenEventIds.add(payload.id);
+        this.changeSeq += 1;
+        this.broadcastUpdate();
 
-        // Общий лок занятости: если фон свободен, держим короткий лок ('push') на время записи.
-        // Откат при сбое записи делаем до освобождения лока и только если ссылку
-        // не успел заменить другой параллельный писатель.
-        const lockTaken = !this.isUpdating;
-        if (lockTaken) {
-            this.isUpdating = true;
-            this._activeLockKind = 'push';
-        }
-        let written = false;
-        try {
-            written = await this._queueWrite();
-            if (written) {
-                if (payload.id != null) this._seenEventIds.add(payload.id);
-            } else if (student.lastEvent === appliedEvent) {
-                student.lastEvent = prevLastEvent;
-                student.currentStatus = prevStatus;
-                if (prevLastAnyEvent === undefined) {
-                    delete student.lastAnyEvent;
-                } else {
-                    student.lastAnyEvent = prevLastAnyEvent;
-                }
-            }
-        } finally {
-            if (lockTaken) {
-                this._activeLockKind = null;
-                this.isUpdating = false;
-            }
-            if (written) this.broadcastUpdate();
-            if (lockTaken) this._flushCoalesced();
+        // Память первична: ошибка диска не отменяет проход, а backoff не стартует заново.
+        if (!this._dirtyRetryTimer && !this._cacheRecoveryPending) {
+            this._queueWrite();
         }
     }
 
@@ -976,8 +1076,10 @@ class PercoService {
             'Content-Type': 'text/event-stream',
             'Cache-Control': 'no-cache',
             'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no',
         });
         res.flushHeaders();
+        res.write(': ok\n\n');
 
         let heartbeat = null;
         const cleanup = () => {

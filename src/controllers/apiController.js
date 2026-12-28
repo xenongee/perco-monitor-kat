@@ -95,7 +95,7 @@ function handleEvent(req, res) {
             throw new Error('Event body is not a raw JSON string');
         }
         payload = JSON.parse(req.body);
-    } catch (e) {
+    } catch {
         return res.status(400).json({ message: 'Malformed event body.' });
     }
 

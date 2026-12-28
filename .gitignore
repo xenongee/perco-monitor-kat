@@ -7,3 +7,4 @@ package-lock.json
 .perco-test-webhook.log
 docs/specs/
 docs/tasks/
+.playwright-cli/

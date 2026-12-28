@@ -8,6 +8,17 @@ const { dir } = require('../utils/helpers');
 const DB_PATH = dir('students.db.json');
 const DB_TMP_PATH = `${DB_PATH}.tmp`;
 
+// Фиксированная ошибка без исходного message: JSON.parse может включить фрагмент файла с ПДн.
+function invalidCacheError() {
+    const error = new Error('Corrupted students cache');
+    error.code = 'CORRUPT_STUDENTS_CACHE';
+    return error;
+}
+
+function isPlainObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 class DBService {
     /**
      * Атомарно записывает данные о студентах в students.db.json:
@@ -42,19 +53,41 @@ class DBService {
      * @returns {Promise<Map>} Map с данными о студентах
      */
     async read() {
+        let studentsData;
         try {
-            const studentsData = await fs.readFile(DB_PATH, 'utf-8');
-            if (studentsData.trim() === '') {
-                return new Map();
-            }
-            const studentsObject = JSON.parse(studentsData);
-            return new Map(Object.entries(studentsObject).map(([key, value]) => [Number(key), value]))
+            studentsData = await fs.readFile(DB_PATH, 'utf-8');
         } catch (e) {
             if (e.code === 'ENOENT') {
                 return new Map();
             }
             throw e;
         }
+        if (studentsData.trim() === '') {
+            return new Map();
+        }
+        let studentsObject;
+        try {
+            studentsObject = JSON.parse(studentsData);
+        } catch (e) {
+            throw invalidCacheError();
+        }
+        if (!isPlainObject(studentsObject)) {
+            throw invalidCacheError();
+        }
+        const studentsMap = new Map();
+        for (const [key, value] of Object.entries(studentsObject)) {
+            const numericKey = Number(key);
+            if (
+                key.trim() === '' ||
+                !Number.isSafeInteger(numericKey) ||
+                String(Number(key)) !== key ||
+                !isPlainObject(value)
+            ) {
+                throw invalidCacheError();
+            }
+            studentsMap.set(numericKey, value);
+        }
+        return studentsMap;
     }
 
     /**
